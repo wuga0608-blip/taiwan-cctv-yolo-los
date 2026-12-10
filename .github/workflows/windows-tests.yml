@@ -1,0 +1,50 @@
+name: Windows tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-tests:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.15.2'
+          architecture: x64
+          cache: pip
+
+      - name: Install test dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run LOS and tracking tests
+        run: python -B check_los.py
+
+      - name: Download and verify YOLO11n test weights
+        shell: pwsh
+        run: |
+          $model = Join-Path $env:RUNNER_TEMP 'yolo11n.pt'
+          $uri = 'https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt'
+          Invoke-WebRequest -Uri $uri -OutFile $model -MaximumRetryCount 2
+          $expected = '0EBBC80D4A7680D14987A577CD21342B65ECFD94632BD9A8DA63AE6417644EE1'
+          if ((Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash -ne $expected) {
+            throw 'The YOLO11n test model does not match the verified SHA256.'
+          }
+          "CCTV_TEST_MODEL_PATH=$model" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run Windows GUI and YOLO integration tests
+        run: python -B check_yolo.py
