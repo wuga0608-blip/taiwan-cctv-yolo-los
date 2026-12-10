@@ -49,8 +49,14 @@ jobs:
           base=http://127.0.0.1:8080
           curl -fsS --retry 20 --retry-all-errors --retry-delay 1 -D health-headers "$base/healthz" -o health-body
           grep -Fxq ok health-body
-          grep -Eiq "^X-Build-Sha: $SOURCE_SHA\\r?$" health-headers
-          grep -Eiq '^Cache-Control: no-store\\r?$' health-headers
+          check_headers() {
+            sed 's/\r$//' "$1" > normalized-headers
+            grep -Fixq "X-Build-Sha: $SOURCE_SHA" normalized-headers &&
+              grep -Fixq 'Cache-Control: no-store' normalized-headers
+          }
+          printf 'X-Build-Sha: %s\r\nCache-Control: no-store\r\n' "$SOURCE_SHA" > crlf-headers
+          check_headers crlf-headers
+          check_headers health-headers
           host='Host: cctv.example.org'
           test "$(curl -s -o /dev/null -w '%{http_code}' -H "$host" "$base/api/catalog")" = 401
           curl -fsS -u "operator:$password" -H "$host" "$base/" | grep -F '台灣交通監測'
