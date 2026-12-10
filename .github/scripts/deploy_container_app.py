@@ -127,7 +127,7 @@ def verify_public_health(fqdn: str, sha: str | None = None) -> None:
                     raise RuntimeError("The public HTTPS /healthz response was not healthy.")
                 if sha is not None and response.headers.get("X-Build-Sha") != sha:
                     raise RuntimeError("The public /healthz build SHA does not match the release commit.")
-                if response.headers.get("Cache-Control", "").lower() != "no-store":
+                if sha is not None and response.headers.get("Cache-Control", "").lower() != "no-store":
                     raise RuntimeError("The public /healthz response is missing Cache-Control: no-store.")
             return
         except (OSError, RuntimeError) as failure:
@@ -193,7 +193,16 @@ def deploy(
     if not fqdn or ingress.get("external") is not True:
         raise RuntimeError("Container App must retain its existing external HTTPS ingress.")
 
-    previous = active_revision(revisions(resource_group, app_name), mode, registry)
+    items = revisions(resource_group, app_name)
+    serving = [
+        item for item in items if properties(item).get("active") is True
+        and (mode == "single" or int(properties(item).get("trafficWeight") or 0) > 0)
+    ]
+    if len(serving) == 1 and not is_healthy(serving[0]):
+        verify_public_health(fqdn)
+        wait_for_revision(dashboard_image(serving[0], registry), resource_group, app_name, registry)
+        items = revisions(resource_group, app_name)
+    previous = active_revision(items, mode, registry)
     previous_image = dashboard_image(previous, registry)
     update_started = previous_image != target_image
     try:
