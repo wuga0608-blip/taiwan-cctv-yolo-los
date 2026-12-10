@@ -1,6 +1,11 @@
 name: Windows tests
 
 on:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: false
+        type: string
   push:
   pull_request:
   workflow_dispatch:
@@ -19,6 +24,7 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
 
       - name: Set up Python

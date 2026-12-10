@@ -1,5 +1,6 @@
 FROM python:3.15.2-slim
 
+ARG BUILD_SHA=unknown
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     PORT=8080 CCTV_DATA_DIR=/data CCTV_MODEL_PATH=/app/yolo11n.pt \
     CCTV_REQUIRE_CLOUD_AUTH=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
@@ -10,6 +11,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+RUN printf '%s\n' "$BUILD_SHA" > /app/build-sha
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
       torch==2.15.0+cpu torchvision==0.29.2+cpu \
