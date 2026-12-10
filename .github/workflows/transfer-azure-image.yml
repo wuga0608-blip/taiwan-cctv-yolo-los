@@ -123,7 +123,7 @@ jobs:
             }
             echo "Reusing existing write-locked image $image"
           else
-            if ! grep -Eiq 'MANIFEST_UNKNOWN|manifest.*(not found|unknown)|repository.*(not found|does not exist)' "$error_file"; then
+            if ! grep -Eiq 'MANIFEST_UNKNOWN|manifest.*(not found|unknown)|repository.*(not found|does not exist)|^ERROR: ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+ )?Error: the specified tag does not exist[.] Correlation ID: [0-9a-f-]{36}[.]?$' "$error_file"; then
               cat "$error_file" >&2
               exit 1
             fi
