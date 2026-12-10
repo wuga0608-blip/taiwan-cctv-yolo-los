@@ -1,0 +1,60 @@
+name: Transfer dashboard image to Azure
+
+on:
+  workflow_dispatch:
+    inputs:
+      client:
+        description: Managed identity client ID
+        required: true
+        type: string
+      tenant:
+        description: Azure tenant ID
+        required: true
+        type: string
+      subscription:
+        description: Azure subscription ID
+        required: true
+        type: string
+      registry:
+        description: Azure registry name
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  transfer:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build -t cctv-dashboard .
+      - name: Mask Azure identifiers in subsequent logs
+        uses: actions/github-script@v8
+        with:
+          script: |
+            for (const value of Object.values(context.payload.inputs || {})) {
+              core.setSecret(value);
+            }
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ inputs.client }}
+          tenant-id: ${{ inputs.tenant }}
+          subscription-id: ${{ inputs.subscription }}
+      - name: Transfer to the private registry
+        env:
+          AZURE_REGISTRY: ${{ inputs.registry }}
+        run: |
+          registry="$(az acr show -n "$AZURE_REGISTRY" --query loginServer -o tsv)"
+          az acr login -n "$AZURE_REGISTRY"
+          image="$registry/dashboard:${GITHUB_SHA:0:12}"
+          docker tag cctv-dashboard "$image"
+          docker push "$image"
