@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>監視器 YOLO＋LOS 人工測試工作台</title>
+<style>
+  :root { color-scheme: light; font: 16px/1.6 system-ui, "Microsoft JhengHei", sans-serif; color: #182e33; background: #f0f5f4; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main { width: min(100% - 2rem, 54rem); margin: 2rem auto 4rem; }
+  h1 { margin: 0; line-height: 1.25; font-size: clamp(1.65rem, 5vw, 2.45rem); }
+  h2 { font-size: 1.15rem; margin: 0 0 .5rem; }
+  p { margin: .45rem 0; }
+  a { color: #075b64; text-underline-offset: .18em; }
+  nav, .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; }
+  nav { margin: .9rem 0 1.4rem; }
+  .panel { margin: 1rem 0; padding: 1.15rem; border: 1px solid #bccdcb; border-radius: .75rem; background: #fff; }
+  .grid { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); }
+  label { display: block; font-weight: 600; }
+  input, select, textarea, button { font: inherit; border-radius: .4rem; }
+  input, select, textarea { width: 100%; padding: .45rem .6rem; border: 1px solid #748b89; background: #fff; color: inherit; }
+  textarea { min-height: 4.5rem; resize: vertical; }
+  button { padding: .45rem .85rem; border: 1px solid #07535b; background: #07535b; color: white; cursor: pointer; }
+  .table-scroll { overflow: auto; max-height: 22rem; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: .55rem; border-bottom: 1px solid #bccdcb; text-align: left; }
+  th { background: #edf5f4; }
+  td input { min-width: 5rem; }
+  :focus-visible { outline: .19rem solid #157b8c; outline-offset: .18rem; }
+  progress { width: min(100%, 14rem); height: 1rem; accent-color: #07535b; }
+  .expected { margin-bottom: .85rem; }
+  #save-status { min-height: 1.6em; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>監視器 YOLO＋LOS 人工測試工作台</h1>
+    <p>先在 Windows 開啟桌面程式，再回此頁勾選結果。紀錄儲存在此瀏覽器，可下載 Markdown 報告。</p>
+    <nav aria-label="專案連結">
+      <a href="https://github.com/wuga0608-blip/taiwan-cctv-yolo-los#安裝與啟動">Windows 安裝與啟動</a>
+      <a href="https://github.com/wuga0608-blip/taiwan-cctv-yolo-los/actions/workflows/windows-tests.yml">Windows 自動測試</a>
+    </nav>
+  </header>
+
+  <form id="review">
+    <section class="panel" aria-labelledby="session-title">
+      <h2 id="session-title">測試資料</h2>
+      <div class="grid">
+        <label>程式版本或 PR <input id="version"></label>
+        <label>縣市／行政區／路段與鏡頭 <input id="camera"></label>
+        <label>觀測起訖（含秒與時區） <input id="period"></label>
+      </div>
+    </section>
+
+    <section id="checks" aria-label="人工測試項目"></section>
+
+    <section class="panel" aria-labelledby="tally-title">
+      <h2 id="tally-title">人工越線點數</h2>
+      <p>依桌面程式的 A、B 方向記錄人工點數。未觀測的格子可留空。</p>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th scope="col">類別</th><th scope="col">方向 A</th><th scope="col">方向 B</th></tr></thead>
+          <tbody id="tally"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="csv-title">
+      <h2 id="csv-title">歷史報表 CSV 預覽</h2>
+      <label>選擇從桌面程式匯出的 CSV <input id="csv-file" type="file" accept=".csv,text/csv"></label>
+      <p id="csv-status" role="status"></p>
+      <div class="table-scroll" id="csv-preview"></div>
+    </section>
+
+    <div class="panel">
+      <div class="toolbar">
+        <progress id="progress" max="6" value="0" aria-label="已填結果項目"></progress>
+        <output id="count"></output>
+        <button type="button" id="export">下載 Markdown 報告</button>
+      </div>
+      <p id="save-status" role="status"></p>
+    </div>
+  </form>
+</main>
+
+<script>
+  const checks = [
+    ["預覽與畫面配置",
+      "依縣市、行政區、路段篩選後雙擊鏡頭，放大和縮小視窗，觀察影像更新。",
+      "右側顯示影像，尚未開始統計時不增加計數。計數欄持續可見。卡頓時記下時間和持續秒數。"],
+    ["雙向越線計數",
+      "設定計數線並開始統計。記下兩個方向各一輛完整跨線車輛的時間、類別及方向。",
+      "每輛車只讓對應方向與類別的計數增加 1。"],
+    ["機車、騎士與行人",
+      "逐筆人工記錄機車與行人越線時間、方向及類別，再與系統結果對照。",
+      "機車及其騎士合計 1 輛機車，真正行人記為行人。記下所有誤判、重複與漏計。"],
+    ["路邊停車",
+      "觀察計數線附近的路邊停車。若有車輛駛離並越線，記下駛離與越線時間。",
+      "停放時不增加通過量，實際跨線後只計入一次。"],
+    ["歷史報表",
+      "結束統計並開啟歷史報表，核對起訖時間和雙向筆數。若要測試刪除，請另外建立一筆測試資料。",
+      "時段顯示到秒，雙向筆數和觀測結果一致。刪除確認後，該筆測試資料自清單移除。"],
+    ["道路服務水準（LOS）",
+      "選擇涵蓋路段及停等範圍的鏡頭，設定車道、兩道量測線、線間實測距離、速限、最長號誌週期與路段起訖。",
+      "核對各方向的有效通過樣本與 LOS。校正或觀測條件不足時記下畫面提示，等級應留空。"]
+  ];
+
+  const statusLabels = {
+    pending: "未測", pass: "通過", fail: "失敗", blocked: "無法測試"
+  };
+  const metadata = [
+    ["version", "程式版本或 PR"],
+    ["camera", "地點與鏡頭"],
+    ["period", "觀測起訖與時區"]
+  ];
+  const storageKey = "taiwan-cctv-yolo-los.manual-review.v1";
+  const form = document.querySelector("#review");
+  const list = document.querySelector("#checks");
+  const progress = document.querySelector("#progress");
+  const saveStatus = document.querySelector("#save-status");
+  const vehicleClasses = ["機車", "行人", "其他車輛"];
+
+  checks.forEach(([title, steps, expected], index) => {
+    const section = document.createElement("section");
+    section.className = "panel";
+    section.setAttribute("aria-labelledby", `title-${index}`);
+    // The HTML below uses only the fixed checklist text, never tester input.
+    section.innerHTML = `
+      <h2 id="title-${index}">${title}</h2>
+      <p>${steps}</p>
+      <p class="expected"><strong>預期結果</strong> ${expected}</p>
+      <div class="grid">
+        <label>結果<select id="result-${index}">
+          ${Object.entries(statusLabels).map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}
+        </select></label>
+        <label>觀察與重現線索<textarea id="notes-${index}"></textarea></label>
+      </div>`;
+    list.append(section);
+  });
+
+  const tally = document.querySelector("#tally");
+  vehicleClasses.forEach((label, index) => {
+    const row = tally.insertRow();
+    const heading = document.createElement("th");
+    heading.scope = "row";
+    heading.textContent = label;
+    row.append(heading);
+    ["A", "B"].forEach(direction => {
+      const field = document.createElement("input");
+      field.id = `tally-${index}-${direction}`;
+      field.type = "number";
+      field.min = "0";
+      field.step = "1";
+      field.setAttribute("aria-label", `${label}方向 ${direction}`);
+      row.insertCell().append(field);
+    });
+  });
+  const fields = Array.from(form.querySelectorAll("input:not([type=file]), select, textarea"));
+
+  // Accept the quoted fields, escaped quotes and embedded line breaks written by Python csv.writer.
+  function parseCsv(source, limit) {
+    const rows = [];
+    let row = [];
+    let field = "";
+    let quoted = false;
+    let closedQuote = false;
+    for (let index = 0; index < source.length; index += 1) {
+      const character = source[index];
+      if (quoted) {
+        if (character === '"' && source[index + 1] === '"') {
+          field += '"';
+          index += 1;
+        } else if (character === '"') {
+          quoted = false;
+          closedQuote = true;
+        } else {
+          field += character;
+        }
+      } else if (character === "," || character === "\n" || character === "\r") {
+        row.push(field);
+        field = "";
+        closedQuote = false;
+        if (character === ",") continue;
+        if (character === "\r" && source[index + 1] === "\n") index += 1;
+        rows.push(row);
+        row = [];
+        if (rows.length === limit) return rows;
+      } else if (character === '"' && !field && !closedQuote) {
+        quoted = true;
+      } else if (character === '"' || closedQuote) {
+        throw new Error("CSV 引號格式錯誤。");
+      } else {
+        field += character;
+      }
+    }
+    if (quoted) throw new Error("CSV 有未結束的引號。");
+    if (row.length || field || closedQuote) rows.push([...row, field]);
+    return rows;
+  }
+
+  const csvFile = document.querySelector("#csv-file");
+  const csvStatus = document.querySelector("#csv-status");
+  const csvPreview = document.querySelector("#csv-preview");
+  csvFile.addEventListener("change", async () => {
+    const file = csvFile.files[0];
+    csvPreview.replaceChildren();
+    csvStatus.textContent = "";
+    if (!file) return;
+    const limit = 25;
+    const maxBytes = 10 * 1024 * 1024;
+    try {
+      if (file.size > maxBytes) throw new Error("請選擇 10 MB 以下的 CSV。");
+      const source = (await file.text()).replace(/^\uFEFF/, "");
+      if (csvFile.files[0] !== file) return;
+      const [headers, ...rows] = parseCsv(source, limit + 2);
+      if (!headers?.some(Boolean)) throw new Error("CSV 沒有可用的欄位。");
+      if (rows.some(row => row.length !== headers.length)) throw new Error("CSV 各列的欄位數不一致。");
+      const table = document.createElement("table");
+      table.setAttribute("aria-label", "CSV 報表預覽");
+      const headerRow = table.createTHead().insertRow();
+      headers.forEach(value => {
+        const cell = document.createElement("th");
+        cell.scope = "col";
+        cell.textContent = value;
+        headerRow.append(cell);
+      });
+      const body = table.createTBody();
+      rows.slice(0, limit).forEach(values => {
+        const row = body.insertRow();
+        values.forEach(value => { row.insertCell().textContent = value; });
+      });
+      csvPreview.append(table);
+      csvStatus.textContent = `${file.name}，${rows.length > limit ? "顯示前" : "顯示"} ${Math.min(rows.length, limit)} 筆。`;
+    } catch (error) {
+      if (csvFile.files[0] === file) csvStatus.textContent = error.message;
+    }
+  });
+
+  function updateProgress() {
+    const complete = [...form.querySelectorAll("select")].filter(field => field.value !== "pending").length;
+    progress.max = checks.length;
+    progress.value = complete;
+    document.querySelector("#count").textContent = `已填結果 ${complete}／${checks.length}`;
+  }
+
+  function restore() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
+      fields.forEach(field => {
+        const value = saved?.[field.id];
+        if (typeof value !== "string") return;
+        if (field.matches("select") && !Object.hasOwn(statusLabels, value)) return;
+        field.value = value;
+      });
+    } catch {
+      saveStatus.textContent = "目前無法讀取本機紀錄，仍可填寫並下載報告。";
+    }
+    updateProgress();
+  }
+
+  function persist() {
+    updateProgress();
+    try {
+      const values = Object.fromEntries(fields.map(field => [field.id, field.value]));
+      localStorage.setItem(storageKey, JSON.stringify(values));
+      saveStatus.textContent = "已儲存到此瀏覽器。";
+    } catch {
+      saveStatus.textContent = "瀏覽器無法儲存，請在離開前下載報告。";
+    }
+  }
+
+  function exportReport() {
+    const value = id => document.getElementById(id).value.trim();
+    const quote = text => (text || "未填寫").split(/\r?\n/).map(line => `> ${line}`).join("\n");
+    const lines = ["# 監視器 YOLO＋LOS 人工測試報告", ""];
+    metadata.forEach(([id, label]) => lines.push(`**${label}**`, quote(value(id)), ""));
+    lines.push("## 人工越線點數", "", "| 類別 | 方向 A | 方向 B |", "| --- | --- | --- |");
+    vehicleClasses.forEach((label, index) => {
+      lines.push(`| ${label} | ${value(`tally-${index}-A`) || "—"} | ${value(`tally-${index}-B`) || "—"} |`);
+    });
+    lines.push("");
+    checks.forEach(([title, , expected], index) => {
+      lines.push(`## ${title}`, "", `結果：${statusLabels[value(`result-${index}`)]}`, "",
+        `預期結果：${expected}`, "", "觀察與重現線索", quote(value(`notes-${index}`)), "");
+    });
+    const url = URL.createObjectURL(new Blob([lines.join("\n")], {type: "text/markdown;charset=utf-8"}));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "cctv-yolo-los-review.md";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  form.addEventListener("submit", event => event.preventDefault());
+  form.addEventListener("input", event => {
+    if (event.target !== csvFile) persist();
+  });
+  document.querySelector("#export").addEventListener("click", exportReport);
+  restore();
+</script>
+</body>
+</html>
