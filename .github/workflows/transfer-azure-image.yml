@@ -123,7 +123,23 @@ jobs:
             }
             echo "Reusing existing write-locked image $image"
           else
-            if ! grep -Eiq 'MANIFEST_UNKNOWN|manifest.*(not found|unknown)|repository.*(not found|does not exist)' "$error_file"; then
+            if ! grep -Eiq 'MANIFEST_UNKNOWN|manifest.*(not found|unknown)|repository.*(not found|does not exist)|^ERROR: ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+ )?Error: the specified tag does not exist[.] Correlation ID: [0-9a-f-]{36}[.]?; then
+              cat "$error_file" >&2
+              exit 1
+            fi
+            docker build --build-arg "BUILD_SHA=$RELEASE_SHA" -t cctv-dashboard "$GITHUB_WORKSPACE/release-src"
+            docker tag cctv-dashboard "$image"
+            docker push "$image"
+            az acr repository update --name "$AZURE_ACR_NAME" \
+              --image "dashboard:$RELEASE_SHA" --write-enabled false --output none
+          fi
+      - name: Deploy and verify public health
+        env:
+          TARGET_IMAGE: ${{ vars.AZURE_ACR_NAME }}.azurecr.io/dashboard:${{ needs.prepare.outputs.release_sha }}
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_CONTAINER_APP: ${{ vars.AZURE_CONTAINER_APP }}
+          AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+        run: python .github/scripts/deploy_container_app.py "$error_file"; then
               cat "$error_file" >&2
               exit 1
             fi
