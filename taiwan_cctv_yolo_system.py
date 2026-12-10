@@ -560,8 +560,12 @@ class TaiwanCCTVFetcher:
             records = json.loads(seed.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
-        covered = {cam.source for cam in self.cameras}
-        self.cameras.extend(CameraInfo.from_dict(row) for row in records if row["source"] not in covered)
+        known_urls = {cam.best_url for cam in self.cameras}
+        for row in records:
+            camera = CameraInfo.from_dict(row)
+            if camera.best_url and camera.best_url not in known_urls:
+                self.cameras.append(camera)
+                known_urls.add(camera.best_url)
 
     def load_cache(self) -> int:
         if not os.path.exists(self.cache_path):

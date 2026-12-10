@@ -141,6 +141,16 @@ def run() -> None:
             assert fetcher.fetch_city("臺南市")[0] == 0
         assert len(TaiwanCCTVFetcher(str(mock_cache)).cameras) == 2
 
+        stale_cache = tmp / "taiwan_cctv_cache.json"
+        stale_cache.write_text(json.dumps([{
+            "cctv_id": "cached-tainan-camera", "source": "臺南市",
+            "description": "舊快取鏡頭", "stream_url": "https://example.test/old-camera",
+        }]), encoding="utf-8")
+        seeded_fetcher = TaiwanCCTVFetcher(str(stale_cache))
+        fuchien_url = "https://trafficvideo.tainan.gov.tw/7e8d489e"
+        fuchien = [camera for camera in seeded_fetcher.cameras if camera.best_url == fuchien_url]
+        assert len(fuchien) == 1 and "府前路一段" in fuchien[0].search_text
+
         root = tk.Tk()
         app = TaiwanCCTVYoloApp(root, str(tmp / "test.db"), str(mock_cache))
         app.var_model_path.set(os.environ.get("CCTV_TEST_MODEL_PATH", "yolo11n.pt"))
