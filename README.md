@@ -35,6 +35,7 @@ py -3.15 -m venv .venv
 使用 Azure Container Apps 時，將容器的目標連接埠設為 `8080`，只開放 HTTPS，並以 `/healthz` 設定健康探測。以 1 vCPU、2 GiB 記憶體和最多一個執行個體開始測試。將 `CCTV_PUBLIC_ORIGIN` 設成容器的完整 HTTPS 網址（無結尾斜線），並以平台密鑰存放 `CCTV_OPERATOR_PASSWORD`（至少 24 個 ASCII 字元）。登入帳號是 `operator`。請勿把密碼提交至 GitHub。
 
 容器使用 `/data` 保存校正及最近一次 LOS 結果。若需跨版本保留，請掛載可由 UID 10001 寫入的持久磁碟。最低執行個體設為 0 時，閒置可縮減資源，冷啟動要等待服務就緒，長時間不使用頁面時執行中的統計可能結束。
+啟動時，映像內的初始鏡頭目錄會逐支補上持久快取中缺少的鏡頭；可使用介面的目錄更新載入最新官方清單。
 
 [Azure for Students](https://azure.microsoft.com/en-us/free/students/) · [Azure Container Apps 部署](https://learn.microsoft.com/en-us/azure/container-apps/containerapp-up)
 
