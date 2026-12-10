@@ -1128,10 +1128,12 @@ class CrossingTrack:
     pending_frames: int = 0
     class_votes: dict[str, float] = field(default_factory=dict)
     class_hits: dict[str, int] = field(default_factory=dict)
+    last_motorcycle: float = float("-inf")
 
     def add_evidence(self, key: str, confidence: float) -> None:
         self.class_votes[key] = self.class_votes.get(key, 0.0) + confidence
-        self.class_hits[key] = self.class_hits.get(key, 0) + 1
+        if confidence > 0:
+            self.class_hits[key] = self.class_hits.get(key, 0) + 1
 
     def observe(self, y: int, line: int, band: int, key: str, confidence: float) -> str | None:
         self.add_evidence(key, confidence)
@@ -1162,6 +1164,24 @@ class CrossingTrack:
         return strongest
 
 
+RIDER_HOLD_SECONDS = 0.8
+
+
+@dataclass(frozen=True)
+class RiderLink:
+    motorcycle_id: int
+    stamp: float
+    rider_box: tuple[int, int, int, int]
+    motorcycle_box: tuple[int, int, int, int]
+    hits: int
+
+    def project(self, box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        dx = (box[0] + box[2] - self.rider_box[0] - self.rider_box[2]) // 2
+        dy = box[3] - self.rider_box[3]
+        x1, y1, x2, y2 = self.motorcycle_box
+        return x1 + dx, y1 + dy, x2 + dx, y2 + dy
+
+
 class YOLOTrafficAnalyzer:
     """
     整合 Ultralytics YOLO 與 ByteTrack 多目標追蹤演算法。
@@ -1184,10 +1204,12 @@ class YOLOTrafficAnalyzer:
         self.travel_samples: dict[str, tuple[int, float]] = {"up": (0, 0.0), "down": (0, 0.0)}
         self.observed_seconds = 0.0
         self.review_count = 0
+        self.pending_people: dict[tuple[int, str | None], tuple[float, bool]] = {}
         self.reset_tracking()
 
     def reset_tracking(self) -> None:
         """Drop track history when identity continuity cannot be established."""
+        self.finish_pending_people()
         predictor = getattr(self.model, "predictor", None)
         for tracker in getattr(predictor, "trackers", ()):
             tracker.reset()
@@ -1197,6 +1219,7 @@ class YOLOTrafficAnalyzer:
         self.crossing_tracks: dict[int, CrossingTrack] = {}
         self.motion_tracks: dict[int, MotionEvidence] = {}
         self.segment_tracks: dict[int, SegmentPass] = {}
+        self.rider_links: dict[int, RiderLink] = {}
         self.measured_tracks: set[tuple[int, str]] = set()
         self.track_trails: dict[int, list[tuple[int, int]]] = {}
         self.track_last_seen: dict[int, float] = {}
@@ -1216,6 +1239,76 @@ class YOLOTrafficAnalyzer:
             detail = f"{key}_{direction}"
             if detail != bucket:
                 self.direction_totals[detail] = self.direction_totals.get(detail, 0) + 1
+
+    def finish_pending_people(self, now: float = float("inf")) -> None:
+        """Give rider association a short window before committing person events."""
+        for event, (deadline, review) in list(self.pending_people.items()):
+            if deadline > now:
+                continue
+            del self.pending_people[event]
+            if review:
+                self.review_count += 1
+            else:
+                self._record_count("person", event[1])
+
+    def _record_track_event(self, track_id: int, key: str, direction: str | None,
+                            motion: MotionEvidence, now: float) -> None:
+        if key == "person":
+            review = motion.velocity is not None and motion.speed >= 2.6
+            self.pending_people[(track_id, direction)] = (now + RIDER_HOLD_SECONDS, review)
+        else:
+            self._record_count(key, direction)
+
+    def _prepare_rider_tracks(self, observations: list, now: float) -> tuple[list, set[int]]:
+        """Use a single motorcycle identity and bridge a brief body-box occlusion."""
+        observations = list(observations)
+        visible = {track_id for _, _, _, track_id, motion, _ in observations if motion is not None}
+        projected = set()
+        motorcycles = [(box, score, track_id, motion) for box, key, score, track_id, motion, _ in observations
+                       if key == "motorcycle" and motion is not None]
+        riders = set()
+        for box, key, _, track_id, motion, _ in observations.copy():
+            if key != "person" or motion is None:
+                continue
+            matches = [
+                (motor_box, motor_id) for motor_box, _, motor_id, motor_motion in motorcycles
+                if shares_motorcycle(box, motor_box, motion, motor_motion)
+            ]
+            if len(matches) == 1:
+                motor_box, motor_id = matches[0]
+                previous = self.rider_links.get(track_id)
+                same = previous and previous.motorcycle_id == motor_id and now - previous.stamp <= RIDER_HOLD_SECONDS
+                hits = min(2, previous.hits + 1) if same else 1
+                self.rider_links[track_id] = RiderLink(motor_id, now, box, motor_box, hits)
+                if hits < 2:
+                    continue
+            else:
+                link = self.rider_links.get(track_id)
+                if link is None or link.hits < 2:
+                    continue
+                if now - link.stamp > RIDER_HOLD_SECONDS or len(matches) > 1 or link.motorcycle_id in visible:
+                    self.rider_links.pop(track_id, None)
+                    continue
+                # Limit extrapolation to plausible movement from the last observed pair.
+                elapsed = now - link.stamp
+                travel = max(abs(box[3] - link.rider_box[3]), abs(box[0] - link.rider_box[0]))
+                if travel > (box[3] - box[1]) * (0.5 + 4 * elapsed):
+                    self.rider_links.pop(track_id, None)
+                    continue
+                motor_id = link.motorcycle_id
+                shifted = link.project(box)
+                if motor_id not in projected:
+                    evidence = self.motion_tracks.get(motor_id)
+                    if evidence is None:
+                        continue
+                    x1, y1, x2, y2 = shifted
+                    evidence.update(now, (x1 + x2) / 2, y2, y2 - y1)
+                    observations.append((shifted, "motorcycle", None, motor_id, evidence, TARGET_CLASSES[3]))
+                    projected.add(motor_id)
+            riders.add(track_id)
+            for direction in ("up", "down", None):
+                self.pending_people.pop((track_id, direction), None)
+        return observations, riders
 
     def pop_interval_counts(self) -> Dict[str, int]:
         snapshot = dict(self.interval_counts)
@@ -1302,8 +1395,7 @@ class YOLOTrafficAnalyzer:
                     motion.update(now, (x1 + x2) / 2, y2, y2 - y1)
                 observations.append((coords, key, float(score), track_id, motion, TARGET_CLASSES[cls_id]))
 
-            motorcycles = [(box, motion) for box, key, _, _, motion, _ in observations
-                           if key == "motorcycle" and motion is not None]
+            observations, riders = self._prepare_rider_tracks(observations, now)
             for box, key, conf, track_id, motion, meta in observations:
                 x1, y1, x2, y2 = box
                 cx = (x1 + x2) // 2
@@ -1311,14 +1403,21 @@ class YOLOTrafficAnalyzer:
                 color = meta["color"]
                 label_override = ""
                 if motion is not None:
+                    evidence_score = conf or 0.0
+                    motorcycle_continuity = conf is None
                     self.track_last_seen[track_id] = now
                     self.track_seen_frames[track_id] = self.track_seen_frames.get(track_id, 0) + 1
                     track = self.crossing_tracks.setdefault(track_id, CrossingTrack())
                     on_road = road_view is None or road_view.on_road(cx / w, y2 / h)
-                    rider = key == "person" and any(
-                        shares_motorcycle(box, motor_box, motion, motor_motion)
-                        for motor_box, motor_motion in motorcycles
-                    )
+                    rider = track_id in riders
+                    if key == "motorcycle" and conf is not None:
+                        track.last_motorcycle = now
+                    if (key == "person" and not rider and track.class_hits.get("motorcycle", 0) >= 2
+                            and now - track.last_motorcycle <= RIDER_HOLD_SECONDS):
+                        key = "motorcycle"
+                        evidence_score = 0.0
+                        motorcycle_continuity = True
+                        label_override = "Motorcycle (tracked)"
                     if rider:
                         label_override = "Motorcycle rider"
                         self.segment_tracks.pop(track_id, None)
@@ -1339,31 +1438,30 @@ class YOLOTrafficAnalyzer:
                             cv2.line(annotated, before, after, color, 2)
 
                         if count_mode == "line":
-                            direction = track.observe(cy, line_y, band, key, conf)
+                            direction = track.observe(cy, line_y, band, key, evidence_score)
+                            resolved = "motorcycle" if motorcycle_continuity else track.best_class(motion.speed)
                             if direction and (track_id, direction) not in self.counted_directions:
                                 self.counted_directions.add((track_id, direction))
-                                resolved = track.best_class(motion.speed)
-                                if resolved == "person" and motion.velocity is not None and motion.speed >= 2.6:
-                                    self.review_count += 1
-                                else:
-                                    self._record_count(resolved, direction)
+                                self._record_track_event(track_id, resolved, direction, motion, now)
                         else:
-                            track.add_evidence(key, conf)
-                            resolved = track.best_class(motion.speed)
+                            track.add_evidence(key, evidence_score)
+                            resolved = "motorcycle" if motorcycle_continuity else track.best_class(motion.speed)
                             moved = resolved not in MOTOR_VEHICLES or motion.clearly_moved(y2 - y1)
                             if track_id not in self.counted_ids and self.track_seen_frames[track_id] >= 2 and moved:
                                 self.counted_ids.add(track_id)
-                                if resolved == "person" and motion.velocity is not None and motion.speed >= 2.6:
-                                    self.review_count += 1
-                                else:
-                                    self._record_count(resolved)
+                                self._record_track_event(track_id, resolved, None, motion, now)
+
+                        if resolved == "motorcycle" and track.class_hits.get("motorcycle", 0) >= 2:
+                            for pending_direction in ("up", "down", None):
+                                if self.pending_people.pop((track_id, pending_direction), None) is not None:
+                                    self._record_count("motorcycle", pending_direction)
 
                         if road_view is not None and on_road:
                             passage = self.segment_tracks.setdefault(track_id, SegmentPass())
                             sample = passage.observe(now, y2 / h, road_view)
                             if sample:
                                 direction, duration = sample
-                                vehicle = track.best_class(motion.speed) in MOTOR_VEHICLES
+                                vehicle = resolved in MOTOR_VEHICLES
                                 if vehicle and (track_id, direction) not in self.measured_tracks:
                                     self.measured_tracks.add((track_id, direction))
                                     n, total_time = self.travel_samples[direction]
@@ -1372,7 +1470,8 @@ class YOLOTrafficAnalyzer:
                 cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
                 cv2.circle(annotated, (cx, cy), 3, color, -1)
                 id_txt = f"#{track_id}" if track_id != -1 else ""
-                label = f"{label_override or meta['en']} {id_txt} {conf:.2f}".strip()
+                score_text = f"{conf:.2f}" if conf is not None else "(tracked)"
+                label = f"{label_override or meta['en']} {id_txt} {score_text}".strip()
                 (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
                 cv2.rectangle(annotated, (x1, max(0, y1 - th - 8)), (x1 + tw + 6, y1), color, -1)
                 cv2.putText(
@@ -1386,7 +1485,10 @@ class YOLOTrafficAnalyzer:
                     cv2.LINE_AA,
                 )
 
+        self.finish_pending_people(now)
         if now - self._last_prune >= TRACK_GAP_SECONDS:
+            self.rider_links = {key: link for key, link in self.rider_links.items()
+                                if now - link.stamp <= RIDER_HOLD_SECONDS}
             for track_id, seen in list(self.track_last_seen.items()):
                 if now - seen > TRACK_GAP_SECONDS:
                     self.track_last_seen.pop(track_id)
@@ -3381,7 +3483,10 @@ class TaiwanCCTVYoloApp:
                 self._log(f"[警告] 工作階段 #{sid} 關閉串流時發生例外：{exc}")
 
             # 2. 寫入最後一批統計（受 claim_tail_flush 保護最多一次，且僅在有實際分析影格時寫入）
-            if analyzer is not None and interval_frames_analyzed > 0 and session.claim_tail_flush():
+            if analyzer is not None:
+                analyzer.finish_pending_people()
+            if (analyzer is not None and (interval_frames_analyzed > 0 or any(analyzer.interval_counts.values()))
+                    and session.claim_tail_flush()):
                 try:
                     remaining = analyzer.pop_interval_counts()
                     end_dt = datetime.datetime.now()

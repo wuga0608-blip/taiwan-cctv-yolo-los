@@ -16,6 +16,30 @@ py -3.15 -m venv .venv
 
 ## 使用方式
 
+### 網頁版即時操作
+
+安裝相同的 Python 套件後，在專案根目錄執行以下指令。瀏覽器會開啟 [本機監測介面](http://127.0.0.1:8765/)。
+
+```powershell
+.\.venv\Scripts\python.exe .\web_app.py --open
+```
+
+依縣市、行政區與路段篩選鏡頭，按「開啟預覽」或雙擊鏡頭即可看影像。開始統計後可查看雙向通過量與 LOS，停止統計後保留本次結果及即時預覽。可展開「計數線與 LOS 校正」調整畫面位置與實測參數。校正與最近一次完成的 LOS 結果存於 `web_data`，各分頁共用同一個鏡頭及統計工作階段。
+
+服務僅監聽本機位址。串流解碼與 YOLO 推論由執行程式的 Windows 電腦處理。若已下載權重，可用 `--model` 指定檔案。若要帶入現有的可信任桌面鏡頭目錄，首次啟動可用 `--import-catalog` 指定快取檔案。按 Ctrl+C 即可關閉伺服器。
+
+### 雲端操作
+
+`Dockerfile` 提供同時執行網頁、串流解碼與 CPU 版 YOLO 的映像。雲端主機只需對外提供 HTTPS，操作者用瀏覽器登入，Windows 電腦可關閉。GitHub Pages 提供人工測試工作台，雲端即時監測透過容器的網址開啟。
+
+使用 Azure Container Apps 時，將容器的目標連接埠設為 `8080`，只開放 HTTPS，並以 `/healthz` 設定健康探測。以 1 vCPU、2 GiB 記憶體和最多一個執行個體開始測試。將 `CCTV_PUBLIC_ORIGIN` 設成容器的完整 HTTPS 網址（無結尾斜線），並以平台密鑰存放 `CCTV_OPERATOR_PASSWORD`（至少 24 個 ASCII 字元）。登入帳號是 `operator`。請勿把密碼提交至 GitHub。
+
+容器使用 `/data` 保存校正及最近一次 LOS 結果。若需跨版本保留，請掛載可由 UID 10001 寫入的持久磁碟。最低執行個體設為 0 時，閒置可縮減資源，冷啟動要等待服務就緒，長時間不使用頁面時執行中的統計可能結束。
+
+[Azure for Students](https://azure.microsoft.com/en-us/free/students/) · [Azure Container Apps 部署](https://learn.microsoft.com/en-us/azure/container-apps/containerapp-up)
+
+### Windows 桌面版
+
 1. 依縣市、行政區和路段篩選鏡頭，雙擊預覽。初始清單涵蓋部分縣市，國道、省道及其他支援來源可在介面更新。[資料來源與涵蓋範圍](DATA_SOURCES.md)
 2. 按「開始統計」啟動雙向計數。箭頭表示畫面方向。歷史資料存在本機 SQLite，原始明細可匯出 CSV，刪除須在介面確認。
 3. 若要計算市區／郊區號誌幹道 LOS，到「道路服務水準 LOS」設定車道範圍、兩道量測線、線間實測距離、速限、最長號誌週期和路段起訖。確認畫面涵蓋該路段及停等範圍後再開始統計。系統按方向累計完整通過樣本，符合觀測條件後顯示等級。[運研所《臺灣公路容量手冊》第十六章](https://thcs.iot.gov.tw/DownLoad/HandBook/CH16.pdf)
@@ -30,6 +54,8 @@ py -3.15 -m venv .venv
 ```
 
 測試使用暫存資料庫和本機測試影像。若已備有權重，可先將環境變數 `CCTV_TEST_MODEL_PATH` 設為權重檔的完整路徑，供 `check_yolo.py` 使用。
+
+GitHub Actions 在推送、Pull Request 或手動觸發時，會在 Windows 2025 依序執行 `check_los.py` 和 `check_yolo.py`。第二項使用官方 YOLO11n 權重，並檢查 SHA-256。測試結果可在儲存庫的 **Actions** 或 Pull Request 的 **Checks** 查看。
 
 ## 人工測試工作台
 
