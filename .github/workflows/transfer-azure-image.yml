@@ -11,10 +11,6 @@ on:
         description: Azure tenant ID
         required: true
         type: string
-      subscription:
-        description: Azure subscription ID
-        required: true
-        type: string
       registry:
         description: Azure registry name
         required: true
@@ -48,13 +44,21 @@ jobs:
         with:
           client-id: ${{ inputs.client }}
           tenant-id: ${{ inputs.tenant }}
-          subscription-id: ${{ inputs.subscription }}
+          allow-no-subscriptions: true
       - name: Transfer to the private registry
         env:
           AZURE_REGISTRY: ${{ inputs.registry }}
+          AZURE_TENANT: ${{ inputs.tenant }}
         run: |
-          registry="$(az acr show -n "$AZURE_REGISTRY" --query loginServer -o tsv)"
-          az acr login -n "$AZURE_REGISTRY"
+          [[ "$AZURE_REGISTRY" =~ ^[a-z0-9]{5,50}$ ]]
+          registry="$AZURE_REGISTRY.azurecr.io"
+          aad="$(az account get-access-token --resource https://containerregistry.azure.net --tenant "$AZURE_TENANT" --query accessToken -o tsv)"
+          echo "::add-mask::$aad"
+          token="$(printf '%s' "$aad" | curl -fsS --retry 3 --data-urlencode 'access_token@-' \
+            --data-urlencode 'grant_type=access_token' --data-urlencode "service=$registry" \
+            --data-urlencode "tenant=$AZURE_TENANT" "https://$registry/oauth2/exchange" | jq -er '.refresh_token')"
+          echo "::add-mask::$token"
+          printf '%s' "$token" | docker login -u 00000000-0000-0000-0000-000000000000 --password-stdin "$registry"
           image="$registry/dashboard:${GITHUB_SHA:0:12}"
           docker tag cctv-dashboard "$image"
           docker push "$image"
