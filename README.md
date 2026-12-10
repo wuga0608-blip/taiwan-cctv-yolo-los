@@ -31,6 +31,10 @@ py -3.15 -m venv .venv
 
 測試使用暫存資料庫和本機測試影像。若已備有權重，可先將環境變數 `CCTV_TEST_MODEL_PATH` 設為權重檔的完整路徑，供 `check_yolo.py` 使用。
 
+## 人工測試工作台
+
+[開啟人工測試工作台](https://wuga0608-blip.github.io/taiwan-cctv-yolo-los/)，在 Windows 啟動桌面程式後，依清單驗證預覽、雙向越線、機車與行人分類、路邊停車排除、歷史報表及 LOS。你可以在網頁標記結果、記錄雙向人工點數、預覽桌面程式匯出的 CSV，並下載 Markdown 報告。測試紀錄儲存在目前瀏覽器，影像預覽、YOLO 與 LOS 計算由 Windows 桌面程式執行。
+
 ## 授權與資料
 
 專案作者尚未指定本專案的程式碼授權。公開發布前請確認採用的授權和 Ultralytics 的使用條件。模型權重由官方管道取得。公開鏡頭資料與行政區界依各來源條款使用，來源見 `DATA_SOURCES.md`。[Ultralytics 授權](https://www.ultralytics.com/license) · [政府資料開放授權條款](https://data.gov.tw/license)
