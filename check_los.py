@@ -65,7 +65,37 @@ def run() -> None:
             (32, 0, 0.41, [85, bottom - 20, 99, bottom]),
         ])
         _, totals = analyzer.process_frame(frame, line_ratio=0.5, road_view=road, frame_timestamp=i * 0.15)
+    boxes = Boxes([])
+    _, totals = analyzer.process_frame(frame, line_ratio=0.5, road_view=road, frame_timestamp=1.8)
     assert (totals["motorcycle"], totals["person"], totals["review_count"]) == (1, 0, 1), totals
+
+    # A confirmed rider carries the existing vehicle ID across a body occlusion.
+    # Vehicle, rider and an independent pedestrian cross the line in each direction.
+    for count_mode in ("line", "unique_id"):
+        for direction in ("up", "down"):
+            analyzer.reset_state()
+            positions = (15, 22, 29, 35, 42, 49, 58, 65, 76, 85, 92)
+            if direction == "up":
+                positions = tuple(100 - position for position in positions)
+            for i, bottom in enumerate(positions):
+                rows = [
+                    (41, 0, 0.8, [47, bottom - 25, 63, bottom - 3]),
+                    (42, 0, 0.8, [88, bottom - 40, 105, bottom]),
+                    (43, 3, 0.8, [3, 40, 15, 60]),
+                ]
+                if i not in (5, 6, 7):
+                    rows.append((40, 3, 0.8, [41, bottom - 13, 68, bottom]))
+                boxes = Boxes(rows)
+                _, totals = analyzer.process_frame(frame, count_mode=count_mode, line_ratio=0.5,
+                                                    road_view=road, frame_timestamp=i * 0.2)
+            boxes = Boxes([(43, 3, 0.8, [3, 40, 15, 60])])
+            _, totals = analyzer.process_frame(frame, count_mode=count_mode, line_ratio=0.5,
+                                                road_view=road, frame_timestamp=6)
+            assert totals["parked_now"] == 1, totals
+            assert (totals["motorcycle"], totals["person"], totals["review_count"]) == (1, 1, 0), totals
+            if count_mode == "line":
+                assert totals[f"motorcycle_{direction}"] == totals[f"person_{direction}"] == 1, totals
+            assert totals["travel_summary"][direction][0] == 1, totals
 
     p, m = MotionEvidence(), MotionEvidence()
     for i in range(4):

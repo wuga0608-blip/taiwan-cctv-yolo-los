@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sqlite3
+import time
 import tempfile
 import tkinter as tk
 from pathlib import Path
@@ -27,7 +28,7 @@ def check_direction_counts(tmp: Path) -> None:
             self.id = tensor([track_id for track_id, _, _ in detections])
             self.cls = tensor([category for _, category, _ in detections])
             self.conf = tensor([0.8 for _ in detections])
-            self.xyxy = tensor([[5, y - 8, 30, y] for _, _, y in detections])
+            self.xyxy = tensor([[5, y - 28, 30, y] for _, _, y in detections])
 
         def __len__(self) -> int:
             return len(self.id)
@@ -37,11 +38,13 @@ def check_direction_counts(tmp: Path) -> None:
     analyzer.model = SimpleNamespace(track=lambda *_args, **_kwargs: [SimpleNamespace(boxes=boxes)])
     analyzer.reset_state()
     frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    stamp = 0.0
 
     def feed(detections: list[tuple[int, int, int]]) -> dict:
-        nonlocal boxes
+        nonlocal boxes, stamp
         boxes = Boxes(detections)
-        return analyzer.process_frame(frame, line_ratio=0.5)[1]
+        stamp += 0.2
+        return analyzer.process_frame(frame, line_ratio=0.5, frame_timestamp=stamp)[1]
 
     # Vehicle A goes down, vehicle B goes up, pedestrian goes up. A momentary
     # motorcycle label and a stationary detection around the line must not add counts.
@@ -52,7 +55,9 @@ def check_direction_counts(tmp: Path) -> None:
     )):
         totals = feed([(1, 3 if index == 4 else 2, down), (2, 7, up),
                        (3, 0, up), (4, 2, jitter)])
-    assert (totals["car"], totals["truck"], totals["person"], totals["motorcycle"]) == (1, 1, 1, 0)
+    for _ in range(4):
+        totals = feed([])
+    assert (totals["car"], totals["truck"], totals["person"], totals["motorcycle"]) == (1, 1, 1, 0), totals
     assert (totals["vehicles_up"], totals["vehicles_down"], totals["person_up"], totals["person_down"]) == (1, 1, 1, 0)
     assert (totals["truck_up"], totals["car_down"]) == (1, 1)
     for y in (40, 35, 65, 70):
@@ -183,14 +188,22 @@ def run() -> None:
         reader = app.preview_reader
         errors = []
 
-        def checked(callback):
+        def wait_for(description, condition, callback, timeout):
+            deadline = time.monotonic() + timeout
+
             def execute():
                 try:
-                    callback()
+                    if condition():
+                        callback()
+                    elif time.monotonic() >= deadline:
+                        raise AssertionError(f"{description}: {app.var_stream_status.get()}")
+                    else:
+                        root.after(50, execute)
                 except Exception as exc:
                     errors.append(exc)
                     app._on_closing()
-            return execute
+
+            root.after(50, execute)
 
         def preview_ready() -> None:
             assert app.var_stream_status.get() == "預覽中"
@@ -199,12 +212,16 @@ def run() -> None:
             assert len(rows) == 1
             app._start_live_monitoring()
             assert app.current_session.stream_reader is reader
+            wait_for("YOLO did not publish a result", lambda: app.var_stream_status.get() == "辨識中", begin_stop, 60)
 
         def begin_stop() -> None:
             assert app.current_session.has_analyzed_frame
             assert app.var_cnt_vehicle_total.get() == "0"
             assert app.var_directions["vehicles"].get() == "↑ 0  ↓ 0"
             app._stop_monitoring_manual()
+            wait_for("Preview did not resume after statistics stopped",
+                     lambda: app.current_session is None and app.var_stream_status.get() == "預覽中",
+                     verify_stopped, 15)
 
         def verify_stopped() -> None:
             assert app.preview_reader is reader and app.var_stream_status.get() == "預覽中"
@@ -213,9 +230,7 @@ def run() -> None:
             assert len(rows) == 2
             app._on_closing()
 
-        root.after(1700, checked(preview_ready))
-        root.after(9400, checked(begin_stop))
-        root.after(11400, checked(verify_stopped))
+        wait_for("Local preview did not open", lambda: app.var_stream_status.get() == "預覽中", preview_ready, 15)
         root.mainloop()
         if errors:
             raise errors[0]
