@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import threading
@@ -44,6 +45,10 @@ ASSETS = {
     "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
 }
 LOG = logging.getLogger(__name__)
+BUILD_SHA_PATH = ROOT / "build-sha"
+BUILD_SHA = BUILD_SHA_PATH.read_text(encoding="ascii").strip() if BUILD_SHA_PATH.is_file() else "unknown"
+if not re.fullmatch(r"[0-9a-f]{40}", BUILD_SHA):
+    BUILD_SHA = "unknown"
 
 
 def camera_key(camera: CameraInfo) -> str:
@@ -360,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         url = urlsplit(self.path)
         if url.path == "/healthz":
-            self._send(200, b"ok")
+            self._send(200, b"ok", **{"X-Build-Sha": BUILD_SHA})
             return
         if not self._authorized():
             return

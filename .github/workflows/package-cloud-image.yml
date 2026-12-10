@@ -19,7 +19,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build dashboard image
-        run: docker build -t cctv-dashboard .
+        run: docker build --build-arg "BUILD_SHA=$GITHUB_SHA" -t cctv-dashboard .
       - name: Package verified image
         run: |
           docker save cctv-dashboard | gzip -1 > dashboard.tar.gz

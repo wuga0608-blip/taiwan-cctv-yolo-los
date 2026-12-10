@@ -36,6 +36,19 @@ py -3.15 -m venv .venv
 
 容器使用 `/data` 保存校正及最近一次 LOS 結果。若需跨版本保留，請掛載可由 UID 10001 寫入的持久磁碟。最低執行個體設為 0 時，閒置可縮減資源，冷啟動要等待服務就緒，長時間不使用頁面時執行中的統計可能結束。
 
+#### GitHub Actions 正式部署
+
+`.github/workflows/transfer-azure-image.yml` 在 `main` push 時先對同一完整 commit SHA 執行 Windows YOLO/LOS 測試與 Linux 容器 smoke tests；PR 只執行這些測試，不會取得 Azure OIDC token 或呼叫正式資源。測試全通過後，才會用 SHA 建立並推送 `dashboard:<40 位 SHA>`，鎖定 ACR tag，再更新既有 Container App 的 image。部署以 `az containerapp update --image` 僅換映像，保留現有 ingress、登入、資料掛載與 ACR pull 設定；部署會等待 revision healthy/running、驗證公開 HTTPS `/healthz` 的 `X-Build-Sha` 和 `Cache-Control: no-store`，並確認 active revision 使用相同 SHA。多 revision 模式會在 readiness 後切換 100% 流量。失敗會恢復上一個健康 revision／映像。部署透過 GitHub `production` environment 序列化。
+
+**一次性設定（不需新增 GitHub secrets）**：
+
+1. 在 GitHub 建立 `production` environment，將 deployment branch 限制為 `main`（可加 required reviewers），並在該 environment 設定以下 Variables：`AZURE_CLIENT_ID`（既有 Azure 身分的 client ID）、`AZURE_TENANT_ID`、`AZURE_SUBSCRIPTION_ID`（Container App 與 ACR 所在 subscription）、`AZURE_ACR_NAME`（不含 `.azurecr.io`）、`AZURE_RESOURCE_GROUP`、`AZURE_CONTAINER_APP`。這些是資源識別值，不是憑證。
+2. 在**既有** Azure service principal 或 user-assigned managed identity 加上 GitHub OIDC federated credential：issuer `https://token.actions.githubusercontent.com`、audience `api://AzureADTokenExchange`、subject `repo:wuga0608-blip/taiwan-cctv-yolo-los:environment:production`。不要建立 client secret。
+3. 只給該身分必要的 RBAC：自訂角色於單一 Container App resource scope（`/subscriptions/<AZURE_SUBSCRIPTION_ID>/resourceGroups/<AZURE_RESOURCE_GROUP>/providers/Microsoft.App/containerApps/<AZURE_CONTAINER_APP>`）授予 `Microsoft.App/containerApps/read`, `Microsoft.App/containerApps/write`, `Microsoft.App/containerApps/revisions/read`；ACR 權限只限該 registry，需允許推送 dashboard image、讀取 repository metadata，以及將 `dashboard:<sha>` 的 `writeEnabled` 設為 `false`。RBAC registry 使用 `AcrPush` 並確認其可更新該 tag attribute；ABAC-enabled registry 使用 `Container Registry Repository Contributor`，加上限制 `repository == 'dashboard'` 的 condition。不要授予 subscription/resource-group Contributor。既有 Container App 的 pull identity 仍需保有該 ACR 的 pull 權限。
+4. 確認 Container App 使用既有外部 HTTPS ingress、健康檢查及 ACR pull identity；部署不會修改這些設定。ACR `dashboard` repo 必須允許以 SHA image tag 設為 write-disabled。
+
+如需手動重跑或回滾，從 `main` 的 **Actions → Transfer dashboard image to Azure → Run workflow** 執行；`release_sha` 留白會重跑目前 `main`，輸入已知的 40 位成功版本 SHA（必須已合入 `main`）則會先對該 commit 重跑相同測試，再部署它。可重現驗收：開一個只改無害文件的 PR，確認兩項測試通過且無部署環境／Azure login；合併後不手動觸發，從 workflow 的 push run 取得 merge commit SHA，執行 `curl -fsS -D - -o /dev/null https://<正式網域>/healthz`，確認 `X-Build-Sha` 完全相同且 `Cache-Control: no-store`，再以 `az containerapp revision list -g "$AZURE_RESOURCE_GROUP" -n "$AZURE_CONTAINER_APP" -o table` 確認 `dashboard:<同一 SHA>` revision active。PR 階段可實測程式、mock rollout/rollback 與 YAML；完整容器 smoke 需可下載 PyTorch/模型的網路，OIDC federation、Azure RBAC/ACR tag locking、revision rollout/rollback 及正式 URL 驗收需完成上述 Azure 權限後實測。
+
 [Azure for Students](https://azure.microsoft.com/en-us/free/students/) · [Azure Container Apps 部署](https://learn.microsoft.com/en-us/azure/container-apps/containerapp-up)
 
 ### Windows 桌面版
@@ -55,7 +68,7 @@ py -3.15 -m venv .venv
 
 測試使用暫存資料庫和本機測試影像。若已備有權重，可先將環境變數 `CCTV_TEST_MODEL_PATH` 設為權重檔的完整路徑，供 `check_yolo.py` 使用。
 
-GitHub Actions 在推送、Pull Request 或手動觸發時，會在 Windows 2025 依序執行 `check_los.py` 和 `check_yolo.py`。第二項使用官方 YOLO11n 權重，並檢查 SHA-256。測試結果可在儲存庫的 **Actions** 或 Pull Request 的 **Checks** 查看。
+GitHub Actions 在推送、Pull Request 或手動觸發時，會在 Windows 2025 依序執行 `check_los.py` 和 `check_yolo.py`。第二項使用官方 YOLO11n 權重，並檢查 SHA-256。雲端 smoke workflow 另外建置 CPU 容器、驗證 YOLO inference、登入限制、目錄 API、唯讀健康端點與映像 SHA 標頭；Azure 發布 workflow 會將兩類測試綁定同一 commit。測試結果可在儲存庫的 **Actions** 或 Pull Request 的 **Checks** 查看。
 
 ## 人工測試工作台
 

@@ -1,29 +1,68 @@
 name: Transfer dashboard image to Azure
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
-      client:
-        description: Managed identity client ID
-        required: true
-        type: string
-      tenant:
-        description: Azure tenant ID
-        required: true
-        type: string
-      registry:
-        description: Azure registry name
-        required: true
+      release_sha:
+        description: Optional full commit SHA to rerun or roll back to
+        required: false
         type: string
 
 permissions:
   contents: read
 
 jobs:
-  transfer:
-    if: github.ref == 'refs/heads/main'
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    outputs:
+      release_sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.release_sha != '' && inputs.release_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release commit
+        id: commit
+        env:
+          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.release_sha != '' && inputs.release_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$RELEASE_SHA" != "$GITHUB_SHA" ]]; then
+            git merge-base --is-ancestor "$RELEASE_SHA" origin/main || {
+              echo "Manual release SHA must already be reachable from main." >&2
+              exit 1
+            }
+          fi
+          echo "sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
+
+  windows-tests:
+    needs: prepare
+    uses: ./.github/workflows/windows-tests.yml
+    with:
+      source_sha: ${{ needs.prepare.outputs.release_sha }}
+
+  container-smoke:
+    needs: prepare
+    uses: ./.github/workflows/cloud-build.yml
+    with:
+      source_sha: ${{ needs.prepare.outputs.release_sha }}
+
+  deploy:
+    needs: [prepare, windows-tests, container-smoke]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: production
+    concurrency:
+      group: azure-production-container-app
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
@@ -31,34 +70,73 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build image
-        run: docker build -t cctv-dashboard .
-      - name: Mask Azure identifiers in subsequent logs
-        uses: actions/github-script@v8
+      - uses: actions/checkout@v7
         with:
-          script: |
-            for (const value of Object.values(context.payload.inputs || {})) {
-              core.setSecret(value);
-            }
+          ref: ${{ needs.prepare.outputs.release_sha }}
+          path: release-src
+          persist-credentials: false
+      - name: Verify deployment configuration
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_CONTAINER_APP: ${{ vars.AZURE_CONTAINER_APP }}
+        run: |
+          set -euo pipefail
+          test -n "$AZURE_CLIENT_ID" || { echo "Missing AZURE_CLIENT_ID." >&2; exit 1; }
+          test -n "$AZURE_TENANT_ID" || { echo "Missing AZURE_TENANT_ID." >&2; exit 1; }
+          test -n "$AZURE_SUBSCRIPTION_ID" || { echo "Missing AZURE_SUBSCRIPTION_ID." >&2; exit 1; }
+          test -n "$AZURE_ACR_NAME" || { echo "Missing AZURE_ACR_NAME." >&2; exit 1; }
+          test -n "$AZURE_RESOURCE_GROUP" || { echo "Missing AZURE_RESOURCE_GROUP." >&2; exit 1; }
+          test -n "$AZURE_CONTAINER_APP" || { echo "Missing AZURE_CONTAINER_APP." >&2; exit 1; }
       - uses: azure/login@v2
         with:
-          client-id: ${{ inputs.client }}
-          tenant-id: ${{ inputs.tenant }}
-          allow-no-subscriptions: true
-      - name: Transfer to the private registry
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Set Azure subscription
         env:
-          AZURE_REGISTRY: ${{ inputs.registry }}
-          AZURE_TENANT: ${{ inputs.tenant }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: az account set --subscription "$AZURE_SUBSCRIPTION_ID"
+      - name: Authenticate to private ACR
+        env:
+          AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+        run: az acr login --name "$AZURE_ACR_NAME"
+      - name: Build and publish immutable commit image
+        env:
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
         run: |
-          [[ "$AZURE_REGISTRY" =~ ^[a-z0-9]{5,50}$ ]]
-          registry="$AZURE_REGISTRY.azurecr.io"
-          aad="$(az account get-access-token --resource https://containerregistry.azure.net --tenant "$AZURE_TENANT" --query accessToken -o tsv)"
-          echo "::add-mask::$aad"
-          token="$(printf '%s' "$aad" | curl -fsS --retry 3 --data-urlencode 'access_token@-' \
-            --data-urlencode 'grant_type=access_token' --data-urlencode "service=$registry" \
-            --data-urlencode "tenant=$AZURE_TENANT" "https://$registry/oauth2/exchange" | jq -er '.refresh_token')"
-          echo "::add-mask::$token"
-          printf '%s' "$token" | docker login -u 00000000-0000-0000-0000-000000000000 --password-stdin "$registry"
-          image="$registry/dashboard:${GITHUB_SHA:0:12}"
-          docker tag cctv-dashboard "$image"
-          docker push "$image"
+          set -euo pipefail
+          [[ "$AZURE_ACR_NAME" =~ ^[a-z0-9]{5,50}$ ]]
+          image="$AZURE_ACR_NAME.azurecr.io/dashboard:$RELEASE_SHA"
+          manifest_file="$(mktemp)"
+          error_file="$(mktemp)"
+          trap 'rm -f "$manifest_file" "$error_file"' EXIT
+          if az acr repository show --name "$AZURE_ACR_NAME" \
+            --image "dashboard:$RELEASE_SHA" --output json >"$manifest_file" 2>"$error_file"; then
+            jq -e '.changeableAttributes.writeEnabled == false' "$manifest_file" >/dev/null || {
+              echo "The existing commit tag is not write-locked; refusing to overwrite it." >&2
+              exit 1
+            }
+            echo "Reusing existing write-locked image $image"
+          else
+            if ! grep -Eiq 'MANIFEST_UNKNOWN|manifest.*(not found|unknown)|repository.*(not found|does not exist)' "$error_file"; then
+              cat "$error_file" >&2
+              exit 1
+            fi
+            docker build --build-arg "BUILD_SHA=$RELEASE_SHA" -t cctv-dashboard "$GITHUB_WORKSPACE/release-src"
+            docker tag cctv-dashboard "$image"
+            docker push "$image"
+            az acr repository update --name "$AZURE_ACR_NAME" \
+              --image "dashboard:$RELEASE_SHA" --write-enabled false --output none
+          fi
+      - name: Deploy and verify public health
+        env:
+          TARGET_IMAGE: ${{ vars.AZURE_ACR_NAME }}.azurecr.io/dashboard:${{ needs.prepare.outputs.release_sha }}
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_CONTAINER_APP: ${{ vars.AZURE_CONTAINER_APP }}
+          AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
+        run: python .github/scripts/deploy_container_app.py

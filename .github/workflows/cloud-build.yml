@@ -1,6 +1,11 @@
 name: Build and smoke-test cloud dashboard
 
 on:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: false
+        type: string
   push:
     branches: [main]
     paths: ['**.py', 'web/**', 'Dockerfile', '.dockerignore', 'requirements.txt', '*.json', '*.json.gz', '.github/workflows/cloud-build.yml']
@@ -18,19 +23,34 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: release-tools
           persist-credentials: false
       - name: Build CPU image
-        run: docker build -t cctv-dashboard .
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: docker build --build-arg "BUILD_SHA=$SOURCE_SHA" -t cctv-dashboard .
       - name: Check model and web ingress
         shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
         run: |
+          set -euo pipefail
+          python release-tools/.github/scripts/test_deploy_container_app.py
           docker run --rm cctv-dashboard python -c "from web_app import YOLOTrafficAnalyzer; import numpy as np; YOLOTrafficAnalyzer('/app/yolo11n.pt').process_frame(np.zeros((360,640,3), dtype=np.uint8))"
           password="$(openssl rand -hex 24)"
           docker run -d --name cctv -p 127.0.0.1:8080:8080 \
             -e CCTV_PUBLIC_ORIGIN=https://cctv.example.org -e CCTV_OPERATOR_PASSWORD="$password" cctv-dashboard
           trap 'docker logs cctv; docker rm -f cctv' EXIT
           base=http://127.0.0.1:8080
-          curl -fsS --retry 20 --retry-all-errors --retry-delay 1 "$base/healthz"
+          curl -fsS --retry 20 --retry-all-errors --retry-delay 1 -D health-headers "$base/healthz" -o health-body
+          grep -Fxq ok health-body
+          grep -Eiq "^X-Build-Sha: $SOURCE_SHA\\r?$" health-headers
+          grep -Eiq '^Cache-Control: no-store\\r?$' health-headers
           host='Host: cctv.example.org'
           test "$(curl -s -o /dev/null -w '%{http_code}' -H "$host" "$base/api/catalog")" = 401
           curl -fsS -u "operator:$password" -H "$host" "$base/" | grep -F '台灣交通監測'
