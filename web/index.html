@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>台灣交通監測｜YOLO＋LOS</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="shell top">
+      <h1>台灣交通監測 <span>YOLO＋LOS</span></h1>
+      <span class="connection" id="connection" role="status">正在連接監測服務</span>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="workspace">
+      <section class="panel catalog">
+        <h2>監視器目錄</h2>
+        <label>縣市 <select id="city"></select></label>
+        <label>行政區 <select id="district"></select></label>
+        <label>路段 <select id="road"></select></label>
+        <label>搜尋鏡頭 <input id="search" type="search" placeholder="道路、路口或設施名稱"></label>
+        <label>鏡頭 <select id="camera" size="8"></select></label>
+        <div class="catalog-actions">
+          <button id="preview" type="button" disabled>開啟預覽</button>
+          <button id="refresh" class="secondary" type="button" disabled>更新縣市目錄</button>
+        </div>
+        <p class="muted" id="catalog-status" role="status"></p>
+      </section>
+      <section class="panel viewer">
+        <div class="section-head">
+          <div><h2>即時影像</h2><p id="camera-name" class="muted">尚未選擇鏡頭</p></div>
+          <span class="pill" id="mode">待選鏡頭</span>
+        </div>
+        <div class="screen">
+          <img id="frame" hidden alt="選定的公開交通監視器畫面">
+          <p id="placeholder">選擇鏡頭開啟預覽</p>
+        </div>
+        <div class="toolbar">
+          <div class="buttons">
+            <button id="start" type="submit" form="calibration" value="start" disabled>開始統計</button>
+            <button id="stop" class="secondary" type="button" disabled>停止統計</button>
+          </div>
+          <p id="stream-status" class="muted" role="status"></p>
+        </div>
+        <p id="error" class="error" role="alert"></p>
+      </section>
+    </div>
+    <div class="results">
+      <section class="panel">
+        <div class="section-head"><h2>雙向越線計數</h2><span id="parked" class="muted"></span></div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th scope="col">類別</th><th scope="col">下 → 上</th><th scope="col">上 → 下</th></tr></thead>
+            <tbody id="counts"></tbody>
+          </table>
+        </div>
+        <p class="muted">方向依畫面判定。路邊靜止車輛排除於通過量。</p>
+      </section>
+      <section class="panel">
+        <h2>道路服務水準（LOS）</h2>
+        <p id="los-status" class="muted">選擇鏡頭後可設定路段校正。</p>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr><th scope="col">方向</th><th scope="col">有效樣本</th><th scope="col">旅行時間（秒）</th>
+                <th scope="col">速率（km/h）</th><th scope="col">速率比</th><th scope="col">LOS</th></tr>
+            </thead>
+            <tbody id="los"></tbody>
+          </table>
+        </div>
+        <p id="observation" class="muted"></p>
+        <details>
+          <summary>計數線與 LOS 校正</summary>
+          <p class="muted">位置由畫面左上角起算。黃色為計數線，青色為 LOS 量測線與車道邊界。儲存後可檢查預覽位置。</p>
+          <form id="calibration">
+            <fieldset id="settings" disabled>
+              <label>計數線高度（%）<input name="line" type="number" min="10" max="90" step="any" value="60" required></label>
+              <label>評估路段起訖<input name="segment_name" maxlength="200" placeholder="起點到終點"></label>
+              <label>上線高度（%）<input name="upper" type="number" min="2" max="98" step="any" required></label>
+              <label>下線高度（%）<input name="lower" type="number" min="2" max="98" step="any" required></label>
+              <label>上線左界（%）<input name="upper_left" type="number" min="0" max="100" step="any" required></label>
+              <label>上線右界（%）<input name="upper_right" type="number" min="0" max="100" step="any" required></label>
+              <label>下線左界（%）<input name="lower_left" type="number" min="0" max="100" step="any" required></label>
+              <label>下線右界（%）<input name="lower_right" type="number" min="0" max="100" step="any" required></label>
+              <label>線間實測距離（m）<input name="distance_m" type="number" min="0" step="any"></label>
+              <label>路段速限（km/h）<input name="speed_limit" type="number" min="0" step="any"></label>
+              <label>最長號誌週期（秒）<input name="cycle_seconds" type="number" min="0" step="any"></label>
+              <label class="check"><input name="covers_study_segment" type="checkbox"> 影像涵蓋評估路段與停等範圍</label>
+              <button type="submit" class="secondary" value="calibrate">儲存校正</button>
+              <p id="calibration-status" class="muted" role="status"></p>
+            </fieldset>
+          </form>
+        </details>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,223 @@
+"use strict";
+
+const byId = id => document.getElementById(id);
+const city = byId("city");
+const district = byId("district");
+const road = byId("road");
+const camera = byId("camera");
+const image = byId("frame");
+const form = byId("calibration");
+const geometry = ["upper", "lower", "upper_left", "upper_right", "lower_left", "lower_right"];
+const measurements = ["distance_m", "speed_limit", "cycle_seconds"];
+const modes = {idle: "待選鏡頭", preview: "只預覽", starting: "啟動 YOLO", counting: "統計中", stopping: "結算中"};
+const collator = new Intl.Collator("zh-Hant");
+let catalog = {cameras: [], cities: []};
+let status = null;
+let actionPending = false;
+let revision = 0;
+let frameKey = "";
+let imageUrl = "";
+let actionError = "";
+let catalogReady = false;
+
+async function request(path, body) {
+  const options = body === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+  };
+  const response = await fetch(path, {...options, signal: AbortSignal.timeout(5000)});
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.error || "無法連接監測服務，請稍後再試。");
+  }
+  return response.json();
+}
+
+function options(select, values, placeholder, previous = select.value) {
+  select.replaceChildren(new Option(placeholder, ""), ...values.map(([key, label]) => new Option(label, key)));
+  if (values.some(([key]) => key === previous)) select.value = previous;
+}
+
+function names(values) {
+  return [...new Set(values)].sort(collator.compare).map(value => [value, value]);
+}
+
+function filterCatalog() {
+  const rows = catalog.cameras;
+  options(city, names([...catalog.cities, ...rows.map(item => item.city)]), "全部縣市");
+  const cityRows = rows.filter(item => !city.value || city.value === item.city);
+  options(district, names(cityRows.map(item => item.district)), "全部行政區");
+  const districtRows = cityRows.filter(item => !district.value || district.value === item.district);
+  options(road, names(districtRows.flatMap(item => item.roads)), "全部路段");
+  const keyword = byId("search").value.trim().replaceAll("臺", "台").toLowerCase();
+  const matches = districtRows.filter(item => (!road.value || item.roads.includes(road.value))
+    && `${item.name} ${item.city} ${item.district} ${item.roads.join(" ")}`.replaceAll("臺", "台").toLowerCase().includes(keyword));
+  options(camera, matches.sort((a, b) => collator.compare(a.name, b.name)).map(item => [
+    item.id, city.value ? item.name : `${item.city}｜${item.name}`
+  ]), matches.length ? `選擇鏡頭（${matches.length} 支）` : "目前篩選條件下沒有可播放的鏡頭");
+  updateControls();
+}
+
+function updateControls() {
+  const active = Boolean(status && ["starting", "counting", "stopping"].includes(status.state));
+  byId("preview").disabled = !camera.value || active || actionPending || !status;
+  byId("refresh").disabled = !catalog.cities.includes(city.value) || status?.catalog_busy || actionPending || !status;
+  byId("start").disabled = !status?.camera || status.state !== "preview" || actionPending;
+  byId("stop").disabled = !active || status.state === "stopping" || actionPending;
+  byId("settings").disabled = !status?.camera || active || actionPending;
+}
+
+function fillSettings() {
+  geometry.forEach(key => { form.elements[key].value = Number((status.view[key] * 100).toFixed(5)); });
+  measurements.forEach(key => { form.elements[key].value = status.view[key] || ""; });
+  form.elements.line.value = status.line;
+  form.elements.segment_name.value = status.view.segment_name;
+  form.elements.covers_study_segment.checked = status.view.covers_study_segment;
+  byId("calibration-status").textContent = "";
+}
+
+function settings() {
+  const values = {};
+  [...geometry, ...measurements, "line"].forEach(key => {
+    values[key] = Number(form.elements[key].value);
+  });
+  values.camera = status.camera;
+  values.segment_name = form.elements.segment_name.value;
+  values.covers_study_segment = form.elements.covers_study_segment.checked;
+  return values;
+}
+
+function setRows(id, rows) {
+  byId(id).replaceChildren(...rows.map(([label, ...values]) => {
+    const row = document.createElement("tr");
+    const title = document.createElement("th");
+    title.scope = "row";
+    title.textContent = label;
+    row.append(title);
+    values.forEach(value => { row.insertCell().textContent = value ?? "—"; });
+    return row;
+  }));
+}
+
+function clearFrame() {
+  revision += 1;
+  frameKey = "";
+  if (imageUrl) URL.revokeObjectURL(imageUrl);
+  imageUrl = "";
+  image.removeAttribute("src");
+  image.hidden = true;
+  byId("placeholder").hidden = false;
+}
+
+function render(next) {
+  const changedCamera = status?.camera !== next.camera;
+  const finishedRefresh = Boolean(status?.catalog_busy && !next.catalog_busy);
+  status = next;
+  if (changedCamera) {
+    clearFrame();
+    if (next.camera) fillSettings();
+  }
+  if (finishedRefresh) refreshCatalog().catch(showError);
+  byId("connection").textContent = "監測服務已連線";
+  byId("connection").classList.remove("offline");
+  byId("camera-name").textContent = next.name || "尚未選擇鏡頭";
+  byId("placeholder").textContent = next.camera ? "等待鏡頭影像…" : "選擇鏡頭開啟預覽";
+  byId("mode").textContent = modes[next.state];
+  const age = next.age === null ? "" : `｜距最近原始影格 ${next.age} 秒`;
+  byId("stream-status").textContent = next.stream_message + age;
+  byId("error").textContent = actionError || next.error;
+  byId("catalog-status").textContent = next.catalog_message;
+  byId("parked").textContent = next.parked === null ? "" : `畫面內排除停車 ${next.parked}`;
+  byId("los-status").textContent = next.camera ? next.los : "選擇鏡頭後可設定路段校正。";
+  byId("observation").textContent = next.camera
+    ? `${next.observation ? "上次觀測結束 " + next.observation.replace("T", " ") + "｜" : ""}有效觀測 ${next.seconds} 秒`
+    : "";
+  setRows("counts", next.counts);
+  setRows("los", next.rows);
+  updateControls();
+}
+
+function showError(error) {
+  actionError = error.message;
+  byId("error").textContent = actionError;
+}
+
+async function refreshCatalog() {
+  catalog = await request("/api/catalog");
+  catalogReady = true;
+  filterCatalog();
+}
+
+async function action(path, body) {
+  if (actionPending) return;
+  actionPending = true;
+  revision += 1;
+  actionError = "";
+  updateControls();
+  try {
+    render(await request(path, body));
+    if (path === "/api/refresh" && !status.catalog_busy) await refreshCatalog();
+    if (path === "/api/calibrate") byId("calibration-status").textContent = "已儲存，請在即時預覽查看線的位置。";
+  } catch (error) {
+    showError(error);
+  } finally {
+    actionPending = false;
+    updateControls();
+  }
+}
+
+async function pollStatus() {
+  const currentRevision = revision;
+  if (!actionPending) {
+    try {
+      const next = await request("/api/status");
+      if (!actionPending && currentRevision === revision) render(next);
+      if (!catalogReady) await refreshCatalog();
+    } catch {
+      byId("connection").textContent = "監測服務未連線";
+      byId("connection").classList.add("offline");
+      status = null;
+      updateControls();
+    }
+  }
+  setTimeout(pollStatus, 700);
+}
+
+async function pollFrame() {
+  const currentRevision = revision;
+  if (status?.camera) {
+    try {
+      const response = await fetch(`/api/frame?after=${encodeURIComponent(frameKey)}`, {signal: AbortSignal.timeout(4000)});
+      if (response.status === 200) {
+        const jpeg = await response.blob();
+        if (currentRevision === revision) {
+          const previous = imageUrl;
+          imageUrl = URL.createObjectURL(jpeg);
+          image.src = imageUrl;
+          image.hidden = false;
+          byId("placeholder").hidden = true;
+          frameKey = response.headers.get("X-Frame-Key");
+          if (previous) URL.revokeObjectURL(previous);
+        }
+      }
+    } catch {
+      // Status polling reports the disconnect while the last image stays visible.
+    }
+  }
+  setTimeout(pollFrame, 125);
+}
+
+city.addEventListener("change", () => { district.value = ""; road.value = ""; filterCatalog(); });
+district.addEventListener("change", () => { road.value = ""; filterCatalog(); });
+road.addEventListener("change", filterCatalog);
+byId("search").addEventListener("input", filterCatalog);
+camera.addEventListener("change", updateControls);
+camera.addEventListener("dblclick", () => byId("preview").click());
+byId("preview").addEventListener("click", () => action("/api/select", {camera: camera.value}));
+byId("refresh").addEventListener("click", () => action("/api/refresh", {city: city.value}));
+byId("stop").addEventListener("click", () => action("/api/stop", {}));
+form.addEventListener("submit", event => {
+  event.preventDefault();
+  if (status?.camera) action(`/api/${event.submitter?.value || "calibrate"}`, settings());
+});
+pollStatus();
+pollFrame();
