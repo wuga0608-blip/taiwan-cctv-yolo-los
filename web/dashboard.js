@@ -116,6 +116,7 @@ function render(next) {
     clearFrame();
     if (next.camera) fillSettings();
   }
+  if (next.stream !== "connected" && (imageUrl || frameKey)) clearFrame();
   if (finishedRefresh) refreshCatalog().catch(showError);
   byId("connection").textContent = "監測服務已連線";
   byId("connection").classList.remove("offline");
@@ -176,6 +177,7 @@ async function pollStatus() {
       byId("connection").textContent = "監測服務未連線";
       byId("connection").classList.add("offline");
       status = null;
+      clearFrame();
       updateControls();
     }
   }
@@ -184,12 +186,12 @@ async function pollStatus() {
 
 async function pollFrame() {
   const currentRevision = revision;
-  if (status?.camera) {
+  if (status?.camera && status.stream === "connected") {
     try {
       const response = await fetch(`/api/frame?after=${encodeURIComponent(frameKey)}`, {signal: AbortSignal.timeout(4000)});
       if (response.status === 200) {
         const jpeg = await response.blob();
-        if (currentRevision === revision) {
+        if (currentRevision === revision && status?.stream === "connected") {
           const previous = imageUrl;
           imageUrl = URL.createObjectURL(jpeg);
           image.src = imageUrl;
@@ -200,7 +202,7 @@ async function pollFrame() {
         }
       }
     } catch {
-      // Status polling reports the disconnect while the last image stays visible.
+      // Status polling clears the last image on disconnect or expiry.
     }
   }
   setTimeout(pollFrame, 125);
