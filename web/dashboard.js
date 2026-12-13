@@ -270,3 +270,90 @@ form.addEventListener("submit", event => {
 });
 pollStatus();
 pollFrame();
+
+// File contents stay in this panel. No API call, storage or change to live state.
+function observationLines(data) {
+  const states = {
+    observed: "觀測達標", interrupted: "斷線、停格或時段未完整",
+    insufficient: "有效樣本不足", no_frames: "未取得可分析影格", error: "分析失敗"
+  };
+  const labels = {car: "汽車", motorcycle: "機車", bus: "公車", truck: "貨車", bicycle: "自行車", person: "行人"};
+  function requireValid(ok) {
+    if (!ok) throw Error();
+  }
+  function stamp(value) {
+    requireValid(typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?\+08:00$/.test(value));
+    const time = Date.parse(value);
+    requireValid(Number.isFinite(time));
+    return time;
+  }
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  const f = value => value.slice(0, 19).replace("T", " ");
+  requireValid(data.schema === "fuchien.line.v1" && data.timezone === "Asia/Taipei" &&
+    data.camera === "https://trafficvideo.tainan.gov.tw/7e8d489e" &&
+    typeof data.state === "string" && Object.hasOwn(states, data.state));
+  const start = stamp(data.start), end = stamp(data.end), duration = (end - start) / 1000;
+  const seconds = data.valid_seconds;
+  requireValid(duration >= 60 && duration < 86400 && Number.isFinite(seconds) && seconds >= 0 &&
+    seconds <= duration && count(data.frames) && count(data.duplicates));
+  const lines = [
+    "府前路一段與台灣銀行前西桿（向西）｜" + states[data.state],
+    "台灣時間 " + f(data.start) + " 至 " + f(data.end),
+    "有效 " + seconds.toFixed(1) + " / " + duration + " 秒（" + (100 * seconds / duration).toFixed(1) +
+      "%）｜分析 " + data.frames + " 張，略過重複 " + data.duplicates + " 張"
+  ];
+  if (data.frames) {
+    const first = stamp(data.first_frame), last = stamp(data.last_frame);
+    requireValid(start <= first && first <= last && last < end && seconds <= (last - first) / 1000 + 0.002);
+    lines.push("首末影格接收 " + f(data.first_frame) + " 至 " + f(data.last_frame));
+  } else {
+    requireValid(data.first_frame === null && data.last_frame === null && seconds === 0);
+  }
+  if (data.state !== "observed") {
+    requireValid(data.counts === null && data.directions === null && data.los.up === null && data.los.down === null);
+    return [...lines, "車流與 LOS 資料不足，不能判為零車。"];
+  }
+  requireValid(data.frames >= 3 && seconds >= duration * 0.95 && seconds <= (data.frames - 1) * 2.5 &&
+    stamp(data.first_frame) - start <= 2500 && end - stamp(data.last_frame) <= 2501);
+  const c = data.counts, d = data.directions;
+  requireValid(Object.keys(labels).every(key => count(c[key])) &&
+    [d.vehicles_up, d.vehicles_down, d.person_up, d.person_down].every(count) &&
+    d.vehicles_up + d.vehicles_down === c.car + c.motorcycle + c.bus + c.truck + c.bicycle &&
+    d.person_up + d.person_down === c.person &&
+    ["up", "down"].every(key => {
+      const grade = data.los[key];
+      return count(data.samples[key]) && (grade === null ||
+        (typeof grade === "string" && /^[A-F]$/.test(grade) && data.samples[key] > 0 &&
+          Number.isFinite(data.cycles) && data.cycles >= 10));
+    }));
+  lines.push("越線次數｜" + Object.keys(labels).map(key => labels[key] + " " + c[key]).join("、"),
+    "畫面方向｜車輛 ↑ " + d.vehicles_up + " ↓ " + d.vehicles_down + "，行人 ↑ " + d.person_up + " ↓ " + d.person_down,
+    "LOS ↑ " + (data.los.up ?? "資料不足") + "（" + data.samples.up + " 筆） ↓ " +
+      (data.los.down ?? "資料不足") + "（" + data.samples.down + " 筆）");
+  return lines;
+}
+
+const localInput = byId("local-report");
+const localResult = byId("local-result");
+function clearLocalReport() {
+  localInput.value = "";
+  localResult.replaceChildren();
+}
+byId("local-clear").addEventListener("click", clearLocalReport);
+localInput.addEventListener("change", async () => {
+  const file = localInput.files[0];
+  localResult.replaceChildren();
+  if (!file) return;
+  try {
+    if (file.size > 16384) throw Error();
+    const lines = observationLines(JSON.parse(await file.text()));
+    if (localInput.files[0] !== file) return;
+    for (const line of lines) {
+      const p = document.createElement("p");
+      p.textContent = line;
+      localResult.append(p);
+    }
+  } catch {
+    if (localInput.files[0] === file) localResult.textContent = "無法讀取，請選擇府前路 v1 統計 JSON（上限 16 KB）。";
+  }
+});
