@@ -102,6 +102,15 @@
         </details>
       </section>
     </div>
+    <section class="panel">
+      <div class="section-head">
+        <h2><label for="local-report">匯入本機統計</label></h2>
+        <button type="button" class="secondary" id="local-clear">清除本機報表</button>
+      </div>
+      <p class="muted">僅在此瀏覽器檢視，未經伺服器驗證。不會上傳或影響即時計數。影格時間採電腦接收時間，無法驗證拍攝時間。</p>
+      <input type="file" id="local-report" accept=".json,application/json">
+      <div id="local-result" role="status"></div>
+    </section>
   </main>
 </body>
 </html>

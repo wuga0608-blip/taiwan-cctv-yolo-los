@@ -22,17 +22,89 @@ from cctv_catalog import decode_rows, resolve_district
 from taiwan_cctv_yolo_system import TaiwanCCTVFetcher, TaiwanCCTVYoloApp, TrafficDatabase, YOLOTrafficAnalyzer
 
 
+class Boxes:
+    def __init__(self, detections: list[tuple[int, int, int]]) -> None:
+        self.id = tensor([track_id for track_id, _, _ in detections])
+        self.cls = tensor([category for _, category, _ in detections])
+        self.conf = tensor([0.8 for _ in detections])
+        self.xyxy = tensor([[5, y - 28, 30, y] for _, _, y in detections])
+
+    def __len__(self) -> int:
+        return len(self.id)
+
+
+def check_local_report(app, tmp: Path):
+    """Drive the scheduled worker, real crossing logic and final writer without a network."""
+    import taiwan_cctv_yolo_system as gui
+
+    app.report_toggle.invoke()
+    assert app.var_local_report.get() and not app.var_sched_save_snap.get()
+    app.report_toggle.invoke()
+    camera = TaiwanCCTVFetcher._city_cameras("臺南市", [{"url": gui.FUCHIEN_URL}])[0]
+    start = 1800000000
+    folder = tmp / "local"
+    for scenario in ("empty", "zero", "cross", "stale", "frozen", "error", "early", "short"):
+        obs = gui.LocalObservation(start, start + 60)
+        session = gui.MonitoringSession(123, camera, "schedule", "", 5, False, False, 1,
+                                        str(folder), 1, observation=obs, road_view=gui.RoadView(),
+                                        line_ratio=0.5, earliest_frame_ts=start - 1)
+        seen = []
+
+        def track(frame, **kwargs):
+            seen.append(int(frame[0, 0, 0]))
+            if scenario == "error":
+                raise ValueError("invalid frame")
+            if scenario != "cross" or len(seen) > 7:
+                return []
+            y = (35, 40, 48, 58, 62, 70, 72)[len(seen) - 1]
+            return [SimpleNamespace(boxes=Boxes([(1, 2, y)]))]
+
+        analyzer = YOLOTrafficAnalyzer.__new__(YOLOTrafficAnalyzer)
+        analyzer.model = SimpleNamespace(track=track)
+        analyzer.reset_state()
+        stamps = iter(range(2, 59) if scenario == "short" else range(-1, 61))
+
+        def snapshot(newer_than):
+            i = next(stamps, None)
+            if i is None or scenario == "empty":
+                session.stopped_at = start + (59 if scenario == "early" else 60)
+                session.stop_event.set()
+                return None, 0, "reconnecting" if scenario == "empty" else "connected", "", "", False
+            if scenario == "stale" and i == 30:
+                return None, start + i, "stale", "", "", True
+            frame = np.full((100, 100, 3), 0 if scenario == "frozen" else i % 256, np.uint8)
+            return frame, start + i, "connected", "", "", True
+
+        session.stream_reader = SimpleNamespace(get_snapshot=snapshot, can_display=lambda _: True,
+                                                stop=lambda **kw: None)
+        previous = set(folder.glob("*"))
+        clock = SimpleNamespace(time=lambda: start, monotonic=time.monotonic, time_ns=time.time_ns)
+        with patch.object(app, "_ensure_yolo_loaded_in_worker", return_value=analyzer), \
+                patch.object(app, "db"), patch.object(gui, "time", clock), \
+                patch.object(session.stop_event, "wait"):
+            app._monitoring_loop(session)
+        assert session.finalized_event.is_set() and not session.cleanup_error
+        path, = set(folder.glob("*")) - previous
+        report = json.loads(path.read_text(encoding="utf-8"))
+        assert report["schema"] == "fuchien.line.v1" and report["camera"] == gui.FUCHIEN_URL
+        assert report["los"] == {"up": None, "down": None}
+        if scenario in ("zero", "cross"):
+            assert seen == list(range(60)) and report["valid_seconds"] == 59
+            assert report["state"] == "observed" and report["counts"]["car"] == int(scenario == "cross")
+            assert report["directions"]["vehicles_down"] == int(scenario == "cross")
+        else:
+            assert report["counts"] is None and report["directions"] is None
+            if scenario == "frozen":
+                assert seen == [0] and report["duplicates"] == 59
+            if scenario == "stale":
+                assert 30 not in seen and report["valid_seconds"] == 57
+            if scenario == "short":
+                assert report["state"] == "insufficient" and report["valid_seconds"] == 56
+            if scenario == "empty":
+                assert not seen and report["state"] == "no_frames"
+
+
 def check_direction_counts(tmp: Path) -> None:
-    class Boxes:
-        def __init__(self, detections: list[tuple[int, int, int]]) -> None:
-            self.id = tensor([track_id for track_id, _, _ in detections])
-            self.cls = tensor([category for _, category, _ in detections])
-            self.conf = tensor([0.8 for _ in detections])
-            self.xyxy = tensor([[5, y - 28, 30, y] for _, _, y in detections])
-
-        def __len__(self) -> int:
-            return len(self.id)
-
     analyzer = YOLOTrafficAnalyzer.__new__(YOLOTrafficAnalyzer)
     boxes = Boxes([])
     analyzer.model = SimpleNamespace(track=lambda *_args, **_kwargs: [SimpleNamespace(boxes=boxes)])
@@ -143,6 +215,7 @@ def run() -> None:
 
         root = tk.Tk()
         app = TaiwanCCTVYoloApp(root, str(tmp / "test.db"), str(mock_cache))
+        check_local_report(app, tmp)
         app.var_model_path.set(os.environ.get("CCTV_TEST_MODEL_PATH", "yolo11n.pt"))
         root.update()
         panel = app.video_container.master

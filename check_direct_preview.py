@@ -4,17 +4,48 @@ import tempfile
 import threading
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cv2
 import numpy as np
 from playwright.sync_api import expect, sync_playwright
 
+from taiwan_cctv_yolo_system import COUNT_KEYS, DIRECTION_COLUMNS, FUCHIEN_VIEW, LocalObservation
 from web_app import Dashboard, DashboardServer, SmartStreamReader, TaiwanCCTVFetcher, TrafficDatabase
 
 
 SOURCE = "https://trafficvideo.tainan.gov.tw/7e8d489e"
 KEY = sha256(SOURCE.encode()).hexdigest()
+
+
+def check_import(page, server):
+    """Import a real writer fixture. Do not send any file content to the dashboard."""
+    writes = []
+    page.on("request", lambda r: writes.append(r.url) if r.method != "GET" else None)
+    with tempfile.TemporaryDirectory() as folder:
+        start = 1800000000
+        obs = LocalObservation(start, start + 60, start, start + 59, 60)
+        session = SimpleNamespace(road_view=FUCHIEN_VIEW, output_dir=folder, confidence=0.35, line_ratio=0.6)
+        analyzer = SimpleNamespace(travel_summary=lambda: {"observed_seconds": 59},
+                                   total_counts=dict.fromkeys(COUNT_KEYS, 0),
+                                   direction_totals=dict.fromkeys(DIRECTION_COLUMNS, 0))
+        picker = page.locator("#local-report")
+        result = page.locator("#local-result")
+        picker.set_input_files(obs.save(session, analyzer, obs.end))
+        expect(result).to_contain_text("汽車 0")
+        expect(result).to_contain_text("LOS ↑ 資料不足")
+        obs.interrupted = True
+        path = obs.save(session, analyzer, obs.end)
+        picker.set_input_files(path)
+        expect(result).to_contain_text("不能判為零車")
+        expect(result).not_to_contain_text("汽車 0")
+        picker.set_input_files(dict(name="new.json", mimeType="application/json",
+                                    buffer=path.read_bytes().replace(b"line.v1", b"line.v2")))
+        expect(result).to_contain_text("無法讀取")
+        page.locator("#local-clear").click()
+        expect(result).to_be_empty()
+        assert writes == [] and server.dashboard.reader is None
 
 
 def exercise(page, server):
@@ -36,6 +67,7 @@ def exercise(page, server):
     page.route("**/*", intercept)
     response = page.goto(server.origin)
     assert f"img-src 'self' blob: {SOURCE};" in response.headers["content-security-policy"]
+    check_import(page, server)
     camera = page.locator("#camera")
     button = page.locator("#direct-toggle")
     frame = page.locator("#direct-frame")
