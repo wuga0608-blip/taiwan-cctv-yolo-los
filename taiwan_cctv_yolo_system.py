@@ -759,11 +759,17 @@ class SmartStreamReader:
     特性：
     - 保留最近一次可辨識之分類失敗原因，不被通用重連文字覆蓋。
     - 收到有效影格後自動重設重試等待時間（backoff）。
-    - stop(wait=False) 會立即關閉使用中的 HTTP 連線，避免停止時長時間卡住。
+    - stop(wait=False) 立即停止提供影格，由讀取執行緒關閉 HTTP 連線。
     """
 
     INITIAL_BACKOFF = 2.0
     MAX_BACKOFF = 15.0
+    HTTP_CONNECT_TIMEOUT = 5.0
+    HTTP_READ_TIMEOUT = 6.0
+    FIRST_FRAME_TIMEOUT = 8.0
+    MAX_FRAME_AGE = 6.0
+    HTTP_READ_SIZE = 4096
+    PAGE_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml", "text/plain", "application/json"})
 
     def __init__(self, url: str, fallback_image_url: str = "", snapshot_interval: float = SNAPSHOT_INTERVAL_SECONDS):
         self.url = url.strip()
@@ -773,18 +779,17 @@ class SmartStreamReader:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._frame_lock = threading.Lock()
-        self._io_lock = threading.Lock()
 
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_ts: float = 0.0
+        self._latest_monotonic: float = 0.0
+        self._first_connection_stamp: float = 0.0
         self._state: str = "connecting"  # connecting | connected | reconnecting | stopped
         self._status_msg: str = "連線中..."
         self._last_error: str = ""
+        self._source_page: bool = False
         self._has_received_frame: bool = False
         self._reset_backoff_flag: bool = False
-
-        self._http_session: Optional[requests.Session] = None
-        self._active_response: Optional[requests.Response] = None
 
         self._is_network_url = "://" in self.url
         self._is_local_file = os.path.isfile(self.url)
@@ -796,38 +801,22 @@ class SmartStreamReader:
 
     def stop(self, wait: bool = True, timeout: float = 2.5) -> None:
         """
-        發出停止訊號並主動中斷目前阻塞中的 HTTP 連線。
+        立即使目前影格失效。讀取執行緒會在讀取返回或逾時後關閉 HTTP。
         主執行緒呼叫時可設 wait=False，避免凍結介面。
         """
         self._stop_event.set()
         with self._frame_lock:
             self._state = "stopped"
             self._status_msg = "已停止"
+            self._latest_frame = None
 
-        self._abort_active_http()
+        # Closing a buffered response from another thread can block on its read lock.
 
         if wait and self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
 
     def is_alive(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
-
-    def _abort_active_http(self) -> None:
-        with self._io_lock:
-            resp = self._active_response
-            sess = self._http_session
-            self._active_response = None
-            self._http_session = None
-        if resp is not None:
-            try:
-                resp.close()
-            except Exception:
-                pass
-        if sess is not None:
-            try:
-                sess.close()
-            except Exception:
-                pass
 
     def get_frame(self) -> Tuple[Optional[np.ndarray], float, str]:
         """相容舊版介面：回傳 (影格, 時間戳, 狀態文字)。"""
@@ -840,24 +829,49 @@ class SmartStreamReader:
         (frame, frame_ts, state, status_msg, last_error, has_received_frame)
         """
         with self._frame_lock:
-            has_new_frame = self._latest_frame is not None and self._latest_ts > newer_than
+            state, status = self._state, self._status_msg
+            fresh = state == "connected" and time.monotonic() - self._latest_monotonic < self.frame_age_limit()
+            if state == "connected" and not fresh:
+                state, status = "stale", "影像已過期，等待新影格或自動重連"
+            has_new_frame = fresh and self._latest_frame is not None and self._latest_ts > newer_than
             frame = self._latest_frame.copy() if copy_frame and has_new_frame else None
             return (
                 frame,
                 self._latest_ts,
-                self._state,
-                self._status_msg,
+                state,
+                status,
                 self._last_error,
                 self._has_received_frame,
             )
 
+    def frame_age_limit(self) -> float:
+        """Allow intentionally slow snapshots without showing indefinitely cached frames."""
+        return max(self.MAX_FRAME_AGE, self.snapshot_interval + 1.0)
+
+    def can_display(self, stamp: float) -> bool:
+        """Check that an encoded/annotated frame still belongs to this live connection."""
+        with self._frame_lock:
+            age = time.monotonic() - self._latest_monotonic + (self._latest_ts - stamp)
+            return (self._state == "connected"
+                    and self._first_connection_stamp <= stamp <= self._latest_ts
+                    and age < self.frame_age_limit())
+
     def _set_frame(self, frame: np.ndarray, status: str = "即時串流中") -> None:
         with self._frame_lock:
+            if self._stop_event.is_set():
+                return
+            now = time.monotonic()
+            ts = time.time()
+            if (self._state != "connected" or now - self._latest_monotonic >= self.frame_age_limit()
+                    or ts < self._latest_ts):
+                self._first_connection_stamp = ts
             self._latest_frame = frame
-            self._latest_ts = time.time()
+            self._latest_ts = ts
+            self._latest_monotonic = now
             self._state = "connected"
             self._status_msg = status
             self._last_error = ""
+            self._source_page = False
             self._has_received_frame = True
             self._reset_backoff_flag = True
 
@@ -867,19 +881,20 @@ class SmartStreamReader:
                 self._state = "connecting"
                 self._status_msg = status
 
-    def _record_error(self, error_reason: str) -> None:
+    def _record_error(self, error_reason: str, *, source_page: bool = False) -> None:
         if not error_reason:
             return
         with self._frame_lock:
             self._last_error = error_reason
+            self._source_page = source_page
 
     def _set_reconnecting(self, wait_sec: float) -> None:
         with self._frame_lock:
             if self._stop_event.is_set():
                 return
-            self._state = "reconnecting"
+            self._state = "source_unavailable" if self._source_page else "reconnecting"
             reason = self._last_error or "串流無回應或已中斷"
-            prefix = "串流中斷" if self._has_received_frame else "連線失敗"
+            prefix = "串流中斷" if self._has_received_frame and not self._source_page else "鏡頭來源暫不可用"
             self._status_msg = f"{prefix}（{reason}），{wait_sec:.0f} 秒後自動重連..."
 
     def _consume_backoff_reset(self) -> bool:
@@ -950,35 +965,44 @@ class SmartStreamReader:
             self._stop_event.wait(backoff)
             backoff = min(backoff * 1.5, self.MAX_BACKOFF)
 
+    def _reject_camera_page(self, response: requests.Response) -> bool:
+        """Reject ordinary web pages before decoding or passing to OpenCV."""
+        media_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if media_type not in self.PAGE_MEDIA_TYPES:
+            return False
+        host = extract_host(response.url or self.url)
+        where = f"（{host}）" if host else ""
+        self._record_error(
+            f"鏡頭來源回傳網頁或文字（HTTP {response.status_code}，{media_type}）{where}，未收到影像",
+            source_page=True,
+        )
+        return True
+
     def _read_http_stream_or_snapshot(self, target_url: str) -> Tuple[bool, bool]:
         """
         讀取 HTTP Multipart MJPEG 或單張 JPEG 快照。
         回傳：(是否成功讀取過有效影格, 失敗時是否建議改用 OpenCV 嘗試)
         """
         self._set_connecting("連線 HTTP 監視器串流中...")
+        if self._stop_event.is_set():
+            return False, False
         sess = requests.Session()
         resp: Optional[requests.Response] = None
 
-        with self._io_lock:
-            if self._stop_event.is_set():
-                sess.close()
-                return False, False
-            self._http_session = sess
-
+        got_any = False
+        timeout = (self.HTTP_CONNECT_TIMEOUT, self.HTTP_READ_TIMEOUT)
         try:
             request_started = time.monotonic()
-            resp = sess.get(target_url, headers=HTTP_HEADERS, stream=True, timeout=(5, 6), verify=True)
-            with self._io_lock:
-                self._active_response = resp
+            resp = sess.get(target_url, headers=HTTP_HEADERS, stream=True, timeout=timeout, verify=True)
             resp.raise_for_status()
+            if self._reject_camera_page(resp):
+                return False, False
             content_type = resp.headers.get("Content-Type", "").lower()
 
             # 情況 A：單張靜態圖片快照 -> 定時輪詢模式
             if "image/jpeg" in content_type or "image/png" in content_type:
                 raw_bytes = resp.content
                 resp.close()
-                with self._io_lock:
-                    self._active_response = None
 
                 frame = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
                 if frame is None:
@@ -994,14 +1018,12 @@ class SmartStreamReader:
                         break
                     try:
                         request_started = time.monotonic()
-                        r2 = sess.get(target_url, headers=HTTP_HEADERS, timeout=(5, 6))
-                        with self._io_lock:
-                            self._active_response = r2
-                        r2.raise_for_status()
-                        frm = cv2.imdecode(np.frombuffer(r2.content, dtype=np.uint8), cv2.IMREAD_COLOR)
-                        r2.close()
-                        with self._io_lock:
-                            self._active_response = None
+                        with sess.get(target_url, headers=HTTP_HEADERS, stream=True,
+                                      timeout=timeout, verify=True) as r2:
+                            r2.raise_for_status()
+                            if self._reject_camera_page(r2):
+                                return got_any, False
+                            frm = cv2.imdecode(np.frombuffer(r2.content, dtype=np.uint8), cv2.IMREAD_COLOR)
                         if frm is None:
                             self._record_error("影像無法解碼（快照回傳無效影像）")
                             return got_any, False
@@ -1015,14 +1037,18 @@ class SmartStreamReader:
             # 情況 B：Multipart MJPEG 串流
             if "multipart" in content_type or "octet-stream" in content_type or content_type == "":
                 buf = bytearray()
-                got_any = False
                 decode_errors = 0
+                deadline = time.monotonic() + self.FIRST_FRAME_TIMEOUT
 
-                for chunk in resp.iter_content(chunk_size=4096):
-                    if self._stop_event.is_set():
+                # Unlike iter_content(n), read1(n) can return a short multipart body
+                # immediately without waiting for the next image to fill the block.
+                while not self._stop_event.is_set():
+                    chunk = resp.raw.read1(self.HTTP_READ_SIZE, decode_content=True)
+                    if self._stop_event.is_set() or not chunk:
                         break
-                    if not chunk:
-                        continue
+                    if time.monotonic() >= deadline:
+                        self._record_error("串流停滯（未收到新影格）" if got_any else "首幀等待逾時")
+                        return got_any, False
                     buf.extend(chunk)
                     if len(buf) > 2 * 1024 * 1024:
                         buf = buf[-512 * 1024:]
@@ -1039,6 +1065,7 @@ class SmartStreamReader:
                             got_any = True
                             decode_errors = 0
                             self._set_frame(frame, "MJPEG 即時串流中")
+                            deadline = time.monotonic() + self.MAX_FRAME_AGE
                         else:
                             decode_errors += 1
                             if decode_errors >= 5:
@@ -1051,20 +1078,22 @@ class SmartStreamReader:
                     self._record_error("串流已由遠端中止")
                 return got_any, False
 
-            # 情況 C：伺服器回傳 HTML / 文字頁面而非串流
-            if "text/html" in content_type or "text/plain" in content_type or "application/json" in content_type:
-                self._record_error(f"影像無法解碼（伺服器回傳 {content_type.split(';')[0]}，非串流畫面）")
-                return False, False
-
             # 其他格式（例如 video/mp4、application/vnd.apple.mpegurl）交由 OpenCV 嘗試
             return False, True
 
         except Exception as exc:
             if not self._stop_event.is_set():
-                self._record_error(classify_stream_error(exc, target_url))
-            return False, False
+                reason = classify_stream_error(exc, target_url)
+                if reason.startswith("連線逾時") and resp is not None:
+                    reason = "串流讀取逾時" if got_any else "首幀讀取逾時"
+                self._record_error(reason)
+            return got_any, False
         finally:
-            self._abort_active_http()
+            try:
+                if resp is not None:
+                    resp.close()
+            finally:
+                sess.close()
 
     def _read_opencv(self, source: str, is_file: bool = False) -> bool:
         """使用 OpenCV VideoCapture 讀取 RTSP / HLS (.m3u8) / 本機影片。"""
@@ -3322,7 +3351,7 @@ class TaiwanCCTVYoloApp:
                 )
 
                 # 處理斷線／連線失敗重連狀態
-                if st_state == "reconnecting":
+                if st_state in {"reconnecting", "source_unavailable", "stale"}:
                     tracking_interrupted = tracking_interrupted or session.has_analyzed_frame
                     err_text = st_err or "串流無回應"
                     if session.has_analyzed_frame:
