@@ -1,0 +1,79 @@
+name: Fuchien macOS read-only sample
+on:
+  push:
+    branches: [diagnostic/fuchien-macos-1213]
+    paths: [.github/workflows/fuchien-macos-sample.yml]
+permissions: {}
+jobs:
+  sample:
+    if: github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 2
+    steps:
+      - name: Read one public MJPEG response in memory
+        run: |
+          swift - <<'SWIFT'
+          import Foundation
+          import ImageIO
+          import CoreGraphics
+          import CryptoKit
+
+          func decode(_ jpeg: Data) -> String? {
+              guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+                    let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                    image.width <= 4096, image.height <= 2160 else { return nil }
+              let w = image.width
+              let h = image.height
+              guard let context = CGContext(data: nil, width: w, height: h,
+                      bitsPerComponent: 8, bytesPerRow: w * 4,
+                      space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+              context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
+              guard let pixels = context.data else { return nil }
+              let bytes = Data(bytes: pixels, count: w * h * 4)
+              return SHA256.hash(data: bytes).description
+          }
+
+          let curl = Process()
+          let output = Pipe()
+          let metrics = Pipe()
+          curl.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+          curl.arguments = ["-q", "--silent", "--proto", "=https", "--connect-timeout", "8",
+              "--max-time", "22", "--max-filesize", "8000000", "--max-redirs", "0",
+              "--write-out", "%{stderr}http=%{http_code} dns_s=%{time_namelookup} tcp_s=%{time_connect} tls_s=%{time_appconnect} total_s=%{time_total} bytes=%{size_download} type=%{content_type}",
+              "https://trafficvideo.tainan.gov.tw/7e8d489e"]
+          curl.standardOutput = output
+          curl.standardError = metrics
+          let start = ProcessInfo.processInfo.systemUptime
+          try curl.run()
+          var buffer = Data()
+          var unique = Set<String>()
+          var decoded = 0
+          var arrivals = [String]()
+          var received = 0
+          while true {
+              let data = output.fileHandleForReading.availableData
+              if data.isEmpty { break }
+              received += data.count
+              if received > 8000000 { curl.terminate(); break }
+              if unique.count >= 5 { continue }
+              buffer.append(data)
+              while let begin = buffer.range(of: Data([0xff, 0xd8])),
+                    let end = buffer.range(of: Data([0xff, 0xd9]), in: begin.upperBound..<buffer.endIndex) {
+                  let frame = buffer.subdata(in: begin.lowerBound..<end.upperBound)
+                  buffer.removeSubrange(buffer.startIndex..<end.upperBound)
+                  if let digest = decode(frame) {
+                      decoded += 1
+                      if unique.insert(digest).inserted {
+                          arrivals.append(String(format: "%.3f", ProcessInfo.processInfo.systemUptime - start))
+                      }
+                  }
+                  if unique.count >= 5 { break }
+              }
+          }
+          output.fileHandleForReading.closeFile()
+          curl.waitUntilExit()
+          let report = String(decoding: metrics.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+          print("SUMMARY received=\(received) decoded=\(decoded) unique=\(unique.count) elapsed_s=\(arrivals) curl=\(curl.terminationStatus) \(report.prefix(200))")
+          if unique.count < 3 || !report.hasPrefix("http=200 ") || !report.lowercased().contains("type=multipart/x-mixed-replace") { exit(1) }
+          SWIFT
