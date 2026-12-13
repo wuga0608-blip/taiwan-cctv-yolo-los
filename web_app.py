@@ -202,7 +202,7 @@ class Dashboard:
             analyzer.reset_state()
             while not self.stop_event.is_set():
                 frame, next_stamp, stream, _, _, _ = reader.get_snapshot(newer_than=stamp)
-                if stream == "reconnecting":
+                if stream != "connected":
                     interrupted = True
                 if frame is None or stream != "connected":
                     self.stop_event.wait(0.05)
@@ -245,7 +245,7 @@ class Dashboard:
             age = None
             if self.reader:
                 _, stamp, stream, message, error, _ = self.reader.get_snapshot(copy_frame=False)
-                if error:
+                if error and error not in message:
                     message = f"{message}｜{error}"
                 if stamp:
                     age = round(max(0, time.time() - stamp), 1)
@@ -271,14 +271,14 @@ class Dashboard:
         with self.lock:
             if not self.reader:
                 return "", None
+            reader = self.reader
             revision, view, line = self.revision, self.view, self.line
-            raw = self.analyzed is None
+            raw = self.analyzed is None or not reader.can_display(self.analyzed[0])
             if raw:
-                _, stamp, _, _, _, has_frame = self.reader.get_snapshot(copy_frame=False)
-                key = f"{revision}:raw:{stamp}"
-                if not has_frame or key == after:
+                _, stamp, stream, _, _, _ = reader.get_snapshot(copy_frame=False)
+                if stream != "connected" or f"{revision}:raw:{stamp}" == after:
                     return "", None
-                frame, stamp, _, _, _, _ = self.reader.get_snapshot()
+                frame, stamp, _, _, _, _ = reader.get_snapshot()
                 key = f"{revision}:raw:{stamp}"
             else:
                 stamp, frame = self.analyzed
@@ -296,7 +296,10 @@ class Dashboard:
         if width > 1280:
             frame = cv2.resize(frame, (1280, round(height * 1280 / width)), interpolation=cv2.INTER_AREA)
         ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 78])
-        return (key, encoded.tobytes()) if ok else ("", None)
+        with self.lock:
+            if not ok or self.reader is not reader or self.revision != revision or not reader.can_display(stamp):
+                return "", None
+        return key, encoded.tobytes()
 
     def close(self) -> None:
         """Release stream and inference resources on shutdown."""
