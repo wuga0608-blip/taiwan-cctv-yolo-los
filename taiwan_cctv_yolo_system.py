@@ -1568,6 +1568,91 @@ class YOLOTrafficAnalyzer:
 # 6. 獨立工作階段封裝（避免重啟與停止競態、確保尾段最多寫入一次）
 # ==============================================================================
 
+FUCHIEN_URL = "https://trafficvideo.tainan.gov.tw" + FUCHIEN_CAMERA_SUFFIX
+PRECONNECT = datetime.timedelta(seconds=15)
+TAIPEI = datetime.timezone(datetime.timedelta(hours=8))
+
+
+@dataclass
+class LocalObservation:
+    """One scheduled window. Timestamps are local receipt times, never camera time."""
+    start: float
+    end: float
+    first: float | None = None
+    last: float | None = None
+    frames: int = 0
+    duplicates: int = 0
+    interrupted: bool = False
+    failed: bool = False
+    digest: bytes | None = None
+
+    def accept(self, frame: np.ndarray, stamp: float) -> bool:
+        if not self.start <= stamp < self.end or (self.last is not None and stamp <= self.last):
+            return False
+        signature = sha256(np.ascontiguousarray(frame)).digest()
+        if signature == self.digest:
+            self.duplicates += 1
+            if self.last is not None and stamp - self.last > TRACK_GAP_SECONDS:
+                self.interrupted = True
+            return False
+        self.digest = signature
+        return True
+
+    def analyzed(self, stamp: float) -> None:
+        if self.first is None:
+            self.first = stamp
+        self.last = stamp
+        self.frames += 1
+
+    def save(self, session, analyzer, stopped: float) -> Path:
+        def iso(stamp):
+            return datetime.datetime.fromtimestamp(stamp, TAIPEI).isoformat() if stamp is not None else None
+
+        duration = self.end - self.start
+        summary = analyzer.travel_summary() if analyzer and self.frames else {}
+        valid = min(duration, summary.get("observed_seconds", 0.0))
+        if self.failed or analyzer is None:
+            state = "error"
+        elif not self.frames:
+            state = "no_frames"
+        elif (self.interrupted or stopped < self.end or self.first - self.start > TRACK_GAP_SECONDS
+              or self.end - self.last > TRACK_GAP_SECONDS):
+            state = "interrupted"
+        elif valid < duration * 0.95 or self.frames < 3:
+            state = "insufficient"
+        else:
+            state = "observed"
+
+        usable = state == "observed"
+        los = {"up": None, "down": None}
+        if usable and session.road_view:
+            _, rows = describe_los(session.road_view, summary)
+            for key, row in zip(los, rows):
+                if row[-1] != "—":
+                    los[key] = row[-1]
+        result = {
+            "schema": "fuchien.line.v1", "camera": FUCHIEN_URL, "timezone": "Asia/Taipei",
+            "start": iso(self.start), "end": iso(self.end),
+            "first_frame": iso(self.first), "last_frame": iso(self.last),
+            "valid_seconds": round(valid, 6), "frames": self.frames, "duplicates": self.duplicates,
+            "state": state, "line_ratio": session.line_ratio, "confidence": session.confidence,
+            "counts": {k: analyzer.total_counts[k] for k in COUNT_KEYS} if usable else None,
+            "directions": {k: analyzer.direction_totals[k] for k in DIRECTION_COLUMNS} if usable else None,
+            "los": los,
+            "samples": {key: summary.get(key, (0, 0))[0] for key in los},
+            "cycles": valid / session.road_view.cycle_seconds if (
+                session.road_view and session.road_view.cycle_seconds
+            ) else None,
+        }
+        folder = Path(session.output_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        date = datetime.datetime.fromtimestamp(self.start, TAIPEI)
+        path = folder / f"fuchien-{date:%Y%m%d-%H%M}-{time.time_ns()}.json"
+        with path.open("x", encoding="utf-8") as out:
+            json.dump(result, out, ensure_ascii=False, allow_nan=False, indent=2)
+        return path
+
+
 @dataclass
 class MonitoringSession:
     """每次即時監控或排程截取的獨立工作階段物件。"""
@@ -1591,6 +1676,8 @@ class MonitoringSession:
     stream_reader: Optional[SmartStreamReader] = None
     shared_reader: bool = False
     earliest_frame_ts: float = 0.0
+    observation: LocalObservation | None = None
+    stopped_at: float | None = None
     worker_thread: Optional[threading.Thread] = None
 
     has_analyzed_frame: bool = False
@@ -1601,6 +1688,7 @@ class MonitoringSession:
 
     def request_stop(self) -> None:
         """非阻塞要求本工作階段停止並主動中斷所屬串流連線。"""
+        self.stopped_at = self.stopped_at or time.time()
         self.stop_event.set()
         reader = self.stream_reader
         if reader is not None and not self.shared_reader:
@@ -1750,6 +1838,7 @@ class TaiwanCCTVYoloApp:
         self.var_sched_daily_start = tk.StringVar(value="07:00")
         self.var_sched_daily_end = tk.StringVar(value="19:00")
         self.var_sched_interval_min = tk.IntVar(value=5)
+        self.var_local_report = tk.BooleanVar(value=False)
         self.var_sched_record_video = tk.BooleanVar(value=False)
         self.var_sched_save_snap = tk.BooleanVar(value=True)
         self.var_sched_snap_min = tk.IntVar(value=15)
@@ -2310,11 +2399,29 @@ class TaiwanCCTVYoloApp:
         )
         self.spn_sched_interval.grid(row=6, column=1, sticky="w", pady=5)
 
-        ttk.Checkbutton(form, text="同時錄製 YOLO 標註影片 (.mp4)", variable=self.var_sched_record_video).grid(row=7, column=0, columnspan=3, sticky="w", pady=5)
+        media = ttk.Frame(form, style="Panel.TFrame")
+        media.grid(row=7, column=0, columnspan=3, sticky="w", pady=5)
+        video = ttk.Checkbutton(media, text="錄影", variable=self.var_sched_record_video)
+        video.pack(side=tk.LEFT)
 
         snap_row = ttk.Frame(form, style="Panel.TFrame")
         snap_row.grid(row=8, column=0, columnspan=3, sticky="w", pady=5)
-        ttk.Checkbutton(snap_row, text="定期儲存標註截圖 (.jpg)，每隔", variable=self.var_sched_save_snap).pack(side=tk.LEFT)
+        snapshots = ttk.Checkbutton(snap_row, text="定期儲存標註截圖 (.jpg)，每隔", variable=self.var_sched_save_snap)
+        snapshots.pack(side=tk.LEFT)
+
+        def toggle_report():
+            enabled = self.var_local_report.get()
+            if enabled:
+                self.var_sched_record_video.set(False)
+                self.var_sched_save_snap.set(False)
+            for widget in (video, snapshots, self.spn_sched_snap):
+                widget.configure(state="disabled" if enabled else "normal")
+
+        self.report_toggle = ttk.Checkbutton(
+            media, text="府前路本機統計 JSON（提前 15 秒連線、不存影像）",
+            variable=self.var_local_report, command=toggle_report,
+        )
+        self.report_toggle.pack(side=tk.LEFT, padx=6)
         self.spn_sched_snap = ttk.Spinbox(
             snap_row,
             from_=1,
@@ -2325,7 +2432,7 @@ class TaiwanCCTVYoloApp:
         self.spn_sched_snap.pack(side=tk.LEFT, padx=6)
         ttk.Label(snap_row, text="分鐘", style="Panel.TLabel").pack(side=tk.LEFT)
 
-        ttk.Label(form, text="影片／截圖存檔資料夾：", style="Panel.TLabel").grid(row=9, column=0, sticky="w", pady=5)
+        ttk.Label(form, text="輸出資料夾：", style="Panel.TLabel").grid(row=9, column=0, sticky="w", pady=5)
         ttk.Entry(form, textvariable=self.var_sched_output_dir, width=26).grid(row=9, column=1, sticky="we", pady=5)
         ttk.Button(form, text="瀏覽", command=self._browse_output_dir).grid(row=9, column=2, padx=(4, 0), pady=5)
 
@@ -3126,6 +3233,7 @@ class TaiwanCCTVYoloApp:
         save_snap: bool,
         snap_min: int,
         output_dir: str,
+        observation: LocalObservation | None = None,
     ) -> None:
         """建立全新獨立工作階段（獨立 session_id 與停止訊號）並啟動背景執行緒。"""
         try:
@@ -3156,12 +3264,13 @@ class TaiwanCCTVYoloApp:
             output_dir=output_dir,
             snapshot_interval=snap_sec,
             confidence=confidence,
-            count_mode=self.var_count_mode.get(),
+            count_mode="line" if observation else self.var_count_mode.get(),
             line_ratio=line_ratio,
             road_view=self._road_view(cam),
             stream_reader=self.preview_reader if reuse_reader else None,
             shared_reader=reuse_reader,
             earliest_frame_ts=time.time(),
+            observation=observation,
         )
 
         self.active_session_id = sid
@@ -3287,6 +3396,7 @@ class TaiwanCCTVYoloApp:
         cam = session.camera
         sid = session.session_id
         mode = session.mode
+        report = session.observation
         mode_prefix = "排程" if mode == "schedule" else "即時"
 
         self._log(f"工作階段 #{sid} 啟動：[{cam.source}] {cam.display_name}（來源：{cam.safe_best_url}，模式：{mode}）")
@@ -3346,12 +3456,16 @@ class TaiwanCCTVYoloApp:
                 reader.start()
 
             while not session.stop_event.is_set():
+                if report and time.time() >= report.end:
+                    break
                 frame, frame_ts, st_state, st_msg, st_err, _has_raw = reader.get_snapshot(
                     newer_than=last_processed_frame_ts,
                 )
 
                 # 處理斷線／連線失敗重連狀態
                 if st_state in {"reconnecting", "source_unavailable", "stale"}:
+                    if report and time.time() >= report.start:
+                        report.interrupted = True
                     tracking_interrupted = tracking_interrupted or session.has_analyzed_frame
                     err_text = st_err or "串流無回應"
                     if session.has_analyzed_frame:
@@ -3401,6 +3515,15 @@ class TaiwanCCTVYoloApp:
                     session.stop_event.wait(0.01)
                     continue
 
+                if report:
+                    if not report.accept(frame, frame_ts):
+                        last_processed_frame_ts = frame_ts
+                        continue
+                    if report.last is not None and (
+                        frame_ts - report.last > TRACK_GAP_SECONDS or not reader.can_display(report.last)
+                    ):
+                        tracking_interrupted = report.interrupted = True
+
                 # 收到第一個原始影格、準備進行首次 YOLO 推論
                 if not session.has_analyzed_frame:
                     _emit_stage_once(
@@ -3433,10 +3556,14 @@ class TaiwanCCTVYoloApp:
                             frame_timestamp=frame_ts,
                         )
                 except Exception as exc:
+                    if report:
+                        report.failed = tracking_interrupted = True
                     self._log(f"[警告] 工作階段 #{sid} YOLO 推論異常：{exc}")
                     session.stop_event.wait(0.2)
                     continue
 
+                if report:
+                    report.analyzed(frame_ts)
                 if session.stop_event.is_set():
                     break
 
@@ -3500,6 +3627,8 @@ class TaiwanCCTVYoloApp:
                     last_flush_ts = now_ts
 
         except Exception as exc:
+            if report:
+                report.failed = True
             session.cleanup_error = f"監控執行異常：{exc}"
             self._log(f"[錯誤] 工作階段 #{sid} 監控迴圈異常：{exc}")
 
@@ -3546,6 +3675,13 @@ class TaiwanCCTVYoloApp:
                     session.cleanup_error = f"{session.cleanup_error}；{err_msg}" if session.cleanup_error else err_msg
                     self._log(f"[錯誤] 工作階段 #{sid} {err_msg}")
 
+            if report:
+                try:
+                    path = report.save(session, analyzer, session.stopped_at or time.time())
+                    self._log(f"本機統計已匯出：{path}")
+                except Exception as exc:
+                    session.cleanup_error = f"本機 JSON 匯出失敗：{exc}"
+                    self._log(session.cleanup_error)
             if analyzer is not None and session.road_view is not None and session.has_analyzed_frame:
                 try:
                     self.db.save_los_result(
@@ -3617,15 +3753,25 @@ class TaiwanCCTVYoloApp:
             self._set_banner(f"日期或時間格式錯誤（請使用 YYYY-MM-DD 與 HH:MM）：{exc}", "error")
             return
 
+        local = self.var_local_report.get()
+        if local:
+            if self.selected_camera.best_url != FUCHIEN_URL or self.selected_camera.image_url not in ("", FUCHIEN_URL):
+                self._set_banner("請選擇府前路一段與台灣銀行前西桿（向西）官方鏡頭。", "warn")
+                return
+            if daily_start >= daily_end or self.var_count_mode.get() != "line":
+                self._set_banner("本機統計請選越線計數，並設定同一天內開始早於結束的時段（台灣時間）。", "warn")
+                return
+
         cfg = {
+            "local": local,
             "camera": self.selected_camera,
             "start_d": start_d,
             "end_d": end_d,
             "daily_start": daily_start,
             "daily_end": daily_end,
             "interval_min": max(1, int(self.var_sched_interval_min.get() or 5)),
-            "record_video": bool(self.var_sched_record_video.get()),
-            "save_snap": bool(self.var_sched_save_snap.get()),
+            "record_video": not local and bool(self.var_sched_record_video.get()),
+            "save_snap": not local and bool(self.var_sched_save_snap.get()),
             "snap_min": max(1, int(self.var_sched_snap_min.get() or 15)),
             "output_dir": self.var_sched_output_dir.get().strip() or os.path.abspath("captured_output"),
         }
@@ -3674,10 +3820,15 @@ class TaiwanCCTVYoloApp:
         """
         cfg = self.schedule_config
         while not self.schedule_stop_event.is_set() and self.schedule_active:
-            now = datetime.datetime.now()
+            now = datetime.datetime.now(TAIPEI if cfg["local"] else None)
             state, desc = self._is_within_schedule(
                 now, cfg["start_d"], cfg["end_d"], cfg["daily_start"], cfg["daily_end"]
             )
+            if cfg["local"] and state in ("before", "waiting_window"):
+                soon = now + PRECONNECT
+                if (cfg["start_d"] <= soon.date() <= cfg["end_d"]
+                        and cfg["daily_start"] <= soon.time() < cfg["daily_end"]):
+                    state, desc = "active", "預先連線中，時段開始後才計數"
             self.root.after(0, lambda s=state, d=desc, c=cfg: self._apply_schedule_tick_on_ui(s, d, c))
 
             if state == "finished":
@@ -3686,13 +3837,24 @@ class TaiwanCCTVYoloApp:
 
     def _apply_schedule_tick_on_ui(self, state: str, desc: str, cfg: dict) -> None:
         """於 Tk 主執行緒處理排程狀態變化。"""
-        if self._is_closing or not self.schedule_active:
+        if self._is_closing or not self.schedule_active or cfg is not self.schedule_config:
             return
 
         self.var_sched_status.set(desc)
 
         if state == "active":
             if not self.is_monitoring and not self.is_stopping and self.current_session is None:
+                observation = None
+                if cfg["local"]:
+                    now = datetime.datetime.now(TAIPEI)
+                    day = now.date() if cfg["daily_start"] <= now.time() < cfg["daily_end"] else (now + PRECONNECT).date()
+                    start = datetime.datetime.combine(day, cfg["daily_start"], TAIPEI)
+                    end = datetime.datetime.combine(day, cfg["daily_end"], TAIPEI)
+                    if not (cfg["start_d"] <= day <= cfg["end_d"] and start - PRECONNECT <= now < end):
+                        return
+                    if cfg.get("report_date") == day:
+                        return
+                    observation = LocalObservation(start.timestamp(), end.timestamp())
                 self._log("進入指定日期時段，自動啟動鏡頭截取與 YOLO 統計...")
                 self._launch_monitoring_worker(
                     cam=cfg["camera"],
@@ -3702,7 +3864,10 @@ class TaiwanCCTVYoloApp:
                     save_snap=cfg["save_snap"],
                     snap_min=cfg["snap_min"],
                     output_dir=cfg["output_dir"],
+                    observation=observation,
                 )
+                if observation and self.current_session is not None:
+                    cfg["report_date"] = day
         elif state in ("before", "waiting_window"):
             if (self.is_monitoring or self.current_session is not None) and not self.is_stopping:
                 self._log("超出今日排程時段，自動暫停截取並保存本時段統計。")
@@ -3719,7 +3884,10 @@ class TaiwanCCTVYoloApp:
 
             def _on_sched_finished():
                 self.var_sched_status.set("排程已完成")
-                self._set_banner("日期區間自動排程已完成！請至報表分頁檢視或匯出 CSV。", "success")
+                if cfg["local"]:
+                    self._set_banner("排程已結束，請在排程紀錄確認 JSON 匯出結果及路徑。", "info")
+                else:
+                    self._set_banner("日期區間自動排程已完成！請至報表分頁檢視或匯出 CSV。", "success")
 
             if (self.is_monitoring or self.current_session is not None) and not self.is_stopping:
                 self._stop_monitoring_internal(
