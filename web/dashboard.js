@@ -6,6 +6,10 @@ const district = byId("district");
 const road = byId("road");
 const camera = byId("camera");
 const image = byId("frame");
+const directImage = byId("direct-frame");
+const directPreview = byId("direct-preview");
+const directToggle = byId("direct-toggle");
+const directStatus = byId("direct-status");
 const form = byId("calibration");
 const geometry = ["upper", "lower", "upper_left", "upper_right", "lower_left", "lower_right"];
 const measurements = ["distance_m", "speed_limit", "cycle_seconds"];
@@ -19,6 +23,7 @@ let frameKey = "";
 let imageUrl = "";
 let actionError = "";
 let catalogReady = false;
+let directTimeout;
 
 async function request(path, body) {
   const options = body === undefined ? {} : {
@@ -98,6 +103,44 @@ function setRows(id, rows) {
   }));
 }
 
+function closeDirectPreview() {
+  clearTimeout(directTimeout);
+  directImage.removeAttribute("src");
+  directImage.hidden = true;
+  directStatus.textContent = "";
+  directToggle.textContent = "直接預覽市府影像";
+  byId("placeholder").hidden = !image.hidden;
+}
+
+function failDirectPreview() {
+  if (!directImage.hasAttribute("src")) return;
+  closeDirectPreview();
+  directStatus.textContent = "瀏覽器未能持續讀取市府影像，請稍後重試。";
+}
+
+directToggle.addEventListener("click", () => {
+  if (directImage.hasAttribute("src")) {
+    closeDirectPreview();
+    return;
+  }
+  if (!status?.direct_preview || directPreview.hidden) return;
+  directStatus.textContent = "正在從瀏覽器連線到臺南市交通局…";
+  directToggle.textContent = "關閉市府預覽";
+  directTimeout = setTimeout(failDirectPreview, 12000);
+  directImage.src = status.direct_preview;
+});
+
+directImage.addEventListener("load", () => {
+  if (!directImage.hasAttribute("src") || !directImage.hidden) return;
+  clearTimeout(directTimeout);
+  directImage.hidden = false;
+  byId("placeholder").hidden = true;
+  directStatus.textContent = "正在顯示市府原始影像";
+});
+
+directImage.addEventListener("error", failDirectPreview);
+window.addEventListener("pagehide", closeDirectPreview);
+
 function clearFrame() {
   revision += 1;
   frameKey = "";
@@ -105,6 +148,8 @@ function clearFrame() {
   imageUrl = "";
   image.removeAttribute("src");
   image.hidden = true;
+  closeDirectPreview();
+  directPreview.hidden = true;
   byId("placeholder").hidden = false;
 }
 
@@ -117,6 +162,8 @@ function render(next) {
     if (next.camera) fillSettings();
   }
   if (next.stream !== "connected" && (imageUrl || frameKey)) clearFrame();
+  directPreview.hidden = !next.direct_preview || next.stream === "connected";
+  if (directPreview.hidden && directStatus.textContent) closeDirectPreview();
   if (finishedRefresh) refreshCatalog().catch(showError);
   byId("connection").textContent = "監測服務已連線";
   byId("connection").classList.remove("offline");

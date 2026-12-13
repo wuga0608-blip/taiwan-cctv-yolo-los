@@ -36,7 +36,13 @@
         </div>
         <div class="screen">
           <img id="frame" hidden alt="選定的公開交通監視器畫面">
+          <img id="direct-frame" hidden referrerpolicy="no-referrer" alt="臺南市交通局府前路原始影像">
           <p id="placeholder">選擇鏡頭開啟預覽</p>
+        </div>
+        <div id="direct-preview" hidden>
+          <button id="direct-toggle" type="button" class="secondary">直接預覽市府影像</button>
+          <p>瀏覽器將直接連至臺南市交通局。僅供預覽，影格時間無法驗證，畫面可能停住。雲端 YOLO 與 LOS 無法使用此影像。</p>
+          <span id="direct-status" role="status"></span>
         </div>
         <div class="toolbar">
           <div class="buttons">
