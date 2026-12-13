@@ -36,6 +36,7 @@ from traffic_los import FUCHIEN_CAMERA_SUFFIX, FUCHIEN_VIEW, RoadView, describe_
 
 
 ROOT = Path(__file__).resolve().parent
+FUCHIEN_PREVIEW = "https://trafficvideo.tainan.gov.tw" + FUCHIEN_CAMERA_SUFFIX
 GEOMETRY = ("upper", "lower", "upper_left", "upper_right", "lower_left", "lower_right")
 MEASUREMENTS = ("distance_m", "speed_limit", "cycle_seconds")
 COUNT_LABELS = {"vehicles": "車輛合計", **{info["key"]: info["zh"] for info in TARGET_CLASSES.values()}}
@@ -259,6 +260,7 @@ class Dashboard:
                 for key, label in COUNT_LABELS.items()
             ]
             return dict(camera=camera_key(self.camera) if self.camera else None,
+                        direct_preview=FUCHIEN_PREVIEW if self.camera and self.camera.best_url == FUCHIEN_PREVIEW else None,
                         name=self.camera.display_name if self.camera else "", state=self.state,
                         stream=stream, stream_message=message, age=age, error=self.error,
                         counts=counts, parked=self.counts.get("parked_now"), los=los, rows=rows,
@@ -339,7 +341,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy",
+                         f"default-src 'self'; img-src 'self' blob: {FUCHIEN_PREVIEW}; frame-ancestors 'none'; base-uri 'none'")
         for name, value in headers.items():
             self.send_header(name, value)
         self.end_headers()
